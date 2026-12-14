@@ -186,16 +186,26 @@ pub fn has_template_tags(prompt: &str) -> bool {
     TEMPLATE_MARKERS.iter().any(|marker| prompt.contains(marker))
 }
 
+/// Ensures `prompt` (and optional `system` prompt) is wrapped with `template` tags
+/// if `prompt` does not already contain known template markers.
+pub fn ensure_template_with_system(
+    template: &ChatTemplate,
+    system: Option<&str>,
+    prompt: &str,
+) -> String {
+    if has_template_tags(prompt) {
+        prompt.to_string()
+    } else {
+        apply_template(template, system.unwrap_or(""), &[], prompt)
+    }
+}
+
 /// Ensures `prompt` is wrapped with `template` tags if it is not already formatted.
 ///
 /// If [`has_template_tags`] returns `true`, `prompt` is returned unchanged to avoid
 /// double-wrapping pre-formatted prompts.
 pub fn ensure_template(template: &ChatTemplate, prompt: &str) -> String {
-    if has_template_tags(prompt) {
-        prompt.to_string()
-    } else {
-        apply_template(template, "", &[], prompt)
-    }
+    ensure_template_with_system(template, None, prompt)
 }
 
 /// Removes `<think>...</think>` reasoning blocks from model output.

@@ -7,15 +7,23 @@ use candle_transformers::models::quantized_phi3;
 use tokenizers::Tokenizer;
 use super::device::{select_device, device_label};
 
+/// Common forward-pass interface implemented by all quantized model backends.
 pub trait ModelBackend: Send {
+    /// Runs a forward pass over `x` starting at token position `index_pos`.
     fn forward(&mut self, x: &Tensor, index_pos: usize) -> candle_core::Result<Tensor>;
 }
 
+/// Supported quantized GGUF model architectures.
 pub enum AnyModel {
+    /// Standard in-memory quantized Llama weights.
     Llama(quantized_llama::ModelWeights),
+    /// Zero-copy mmap Llama weights with layer-by-layer streaming.
     StreamingLlama(super::streaming_llama::StreamingLlamaWeights),
+    /// Quantized Qwen 2 / 2.5 weights.
     Qwen2(quantized_qwen2::ModelWeights),
+    /// Quantized Gemma 2 / 3 weights.
     Gemma3(quantized_gemma3::ModelWeights),
+    /// Quantized Phi 3 / 4 weights.
     Phi3(quantized_phi3::ModelWeights),
 }
 
@@ -31,14 +39,21 @@ impl ModelBackend for AnyModel {
     }
 }
 
+/// Runtime state for a loaded GGUF model and its tokenizer.
 pub struct LlamaState<M: ModelBackend = AnyModel> {
-    pub model:       M,
-    pub tokenizer:   Tokenizer,
-    pub device:      Device,
+    /// Active model weights backend.
+    pub model: M,
+    /// HuggingFace tokenizer associated with the model.
+    pub tokenizer: Tokenizer,
+    /// Compute device hosting the active tensors.
+    pub device: Device,
+    /// Human-readable name of `device` (e.g., `"CUDA:0"`, `"Metal:0"`, `"CPU"`).
     pub device_name: String,
-    pub eos_token:   u32,
+    /// Resolved end-of-sequence token ID.
+    pub eos_token: u32,
 }
 
+/// Loads a GGUF model and its tokenizer onto a specific compute `device`.
 pub fn try_load_on_device(model_name: &str, device: Device) -> anyhow::Result<LlamaState<AnyModel>> {
     let device_name = device_label(&device);
     let models_dir = crate::get_models_dir();
@@ -110,12 +125,18 @@ pub fn try_load_on_device(model_name: &str, device: Device) -> anyhow::Result<Ll
         }
     };
 
-    let tokenizer_path = models_dir.join(format!("{model_name}-tokenizer.json"));
+    let named_tokenizer = models_dir.join(format!("{model_name}-tokenizer.json"));
+    let fallback_tokenizer = models_dir.join("tokenizer.json");
+    let tokenizer_path = if named_tokenizer.exists() {
+        named_tokenizer
+    } else {
+        fallback_tokenizer
+    };
     let tokenizer = Tokenizer::from_file(&tokenizer_path)
         .map_err(|e| anyhow::anyhow!(
-            "Tokenizer not found at {}: {e}\n\
-             Run `uneven init` to download it.",
-             tokenizer_path.display()
+            "Tokenizer not found in {}: expected '{}-tokenizer.json' or 'tokenizer.json' ({e})",
+            models_dir.display(),
+            model_name
         ))?;
 
     let eos_token = eos_from_gguf
@@ -129,6 +150,7 @@ pub fn try_load_on_device(model_name: &str, device: Device) -> anyhow::Result<Ll
     Ok(LlamaState { model, tokenizer, device, device_name, eos_token })
 }
 
+/// Loads a GGUF model onto the best available device, falling back to CPU on GPU failure.
 pub fn try_load(model_name: &str) -> anyhow::Result<LlamaState<AnyModel>> {
     let device = select_device();
     let is_cpu = matches!(device, Device::Cpu);

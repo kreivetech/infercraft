@@ -27,53 +27,58 @@ Add `infercraft` to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-infercraft = "0.1.1"
+infercraft = "0.1.2"
 ```
 
 ### Hardware Acceleration (Optional Features)
 
 ```toml
 # NVIDIA CUDA acceleration
-infercraft = { version = "0.1.1", features = ["cuda"] }
+infercraft = { version = "0.1.2", features = ["cuda"] }
 
 # Apple Metal acceleration
-infercraft = { version = "0.1.1", features = ["metal"] }
+infercraft = { version = "0.1.2", features = ["metal"] }
 ```
 
 ---
 
 ## Quick Examples
 
-### 1. Streaming Local LLM Inference
+### 1. Simple Inference with `InferCraft` & `InferConfig`
+
+Point `InferCraft::load` directly at your `.gguf` file (with `<stem>-tokenizer.json` or `tokenizer.json` in the same directory) and pass raw `prompt` / `system_prompt` strings — chat template tags are injected automatically.
 
 ```rust
-use infercraft::{load_model, run_inference_streaming};
+use infercraft::{InferConfig, InferCraft};
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    // Load GGUF model with 4 threads
-    load_model("smollm2-135m-q4", 4).await?;
+    // Load GGUF model directly by file path
+    let llm = InferCraft::load("/path/to/smollm2-135m-q4.gguf").await?;
 
-    let prompt = "Explain quantum computing in one short sentence:";
+    // Explicit generation configuration
+    let config = InferConfig {
+        max_tokens: 128,
+        temperature: 0.7,
+        ..Default::default()
+    };
 
-    // Stream tokens in real time
-    let (complete_text, token_count) = run_inference_streaming(
-        prompt,
-        64,     // max_tokens
-        0.7,    // temperature
-        None,   // top_p
-        1.1,    // repeat_penalty
-        2048,   // max_context
-        None,   // grammar
-        |token| print!("{}", token),
-    ).await?;
+    // Stream tokens in real time with optional system prompt
+    let answer = llm
+        .generate_streaming(
+            "Explain quantum computing in one short sentence.",
+            Some("You are a concise technical assistant."),
+            &config,
+            |token| print!("{}", token),
+        )
+        .await?;
 
-    println!("\nGenerated {} tokens.", token_count);
+    println!("\nComplete response ({} chars).", answer.len());
     Ok(())
 }
 ```
 
-> **Note:** `run_inference` and `run_inference_streaming` automatically detect the loaded model's chat template and wrap raw prompts before tokenization. If you need a custom system prompt or multi-turn history, format your prompt with `infercraft::chat_template::apply_template` — pre-formatted prompts are passed through without double-wrapping.
+> **Note:** `InferCraft::generate` and `InferCraft::generate_streaming` (as well as `run_inference` / `run_inference_streaming`) automatically inject the loaded model's chat template tags for raw prompts. Pre-formatted prompts built with `infercraft::chat_template::apply_template` are passed through without double-wrapping.
 
 ---
 

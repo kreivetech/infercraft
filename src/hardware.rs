@@ -2,34 +2,54 @@ use crate::error::InferError;
 use std::process::Command;
 use std::thread;
 
+/// Classification of a detected GPU device.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GpuKind {
+    /// Dedicated GPU with its own VRAM (e.g., NVIDIA CUDA).
     Discrete,
+    /// Integrated or unified-memory GPU sharing system RAM.
     Integrated,
 }
 
+/// Hardware capabilities and memory budget for the detected GPU.
 #[derive(Debug, Clone)]
 pub struct GpuInfo {
+    /// Whether a compatible GPU was detected.
     pub detected: bool,
+    /// Optional human-readable GPU device name.
     pub name: Option<String>,
+    /// Whether the GPU is discrete or integrated/UMA.
     pub kind: Option<GpuKind>,
+    /// `true` when the GPU shares unified system memory.
     pub is_integrated: bool,
-    pub vram_total: Option<u32>, // in MB (dedicated or shared UMA)
-    pub vram_free: Option<u32>,  // in MB (dedicated or available shared UMA)
+    /// Total VRAM (or shared UMA budget) in megabytes.
+    pub vram_total: Option<u32>,
+    /// Available VRAM (or shared UMA budget) in megabytes.
+    pub vram_free: Option<u32>,
+    /// Whether GPU offload is recommended for inference.
     pub use_gpu: bool,
+    /// Recommended number of transformer layers to offload to the GPU.
     pub gpu_layers: u32,
 }
 
+/// Complete system hardware profile and model sizing recommendation.
 #[derive(Debug, Clone)]
 pub struct HardwareInfo {
+    /// Detected GPU details and offload recommendation.
     pub gpu: GpuInfo,
+    /// Logical CPU core count.
     pub cpu_cores: usize,
+    /// Total system RAM in megabytes.
     pub ram_total_mb: u64,
+    /// `true` on constrained hardware where thread/chunk throttling is advised.
     pub is_weak_system: bool,
+    /// Human-readable hardware diagnosis and recommendation.
     pub recommendation: String,
+    /// Suggested default model identifier for the detected hardware.
     pub recommended_model_id: String,
 }
 
+/// Cross-platform hardware profiler for CPU, RAM, and GPU/UMA calibration.
 pub struct HardwareDetector;
 
 impl Default for HardwareDetector {
@@ -39,10 +59,12 @@ impl Default for HardwareDetector {
 }
 
 impl HardwareDetector {
+    /// Creates a new [`HardwareDetector`].
     pub fn new() -> Self {
         HardwareDetector
     }
 
+    /// Probes system CPU, RAM, and GPU capabilities and returns a [`HardwareInfo`] report.
     pub fn detect_system(&self) -> Result<HardwareInfo, InferError> {
         let ram_total_mb = self.detect_ram();
         let gpu = self.detect_gpu();

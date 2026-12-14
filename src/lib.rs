@@ -19,7 +19,7 @@ pub mod types;
 pub use error::{InferError, UnevenError};
 pub use hardware::{GpuInfo, GpuKind, HardwareDetector, HardwareInfo};
 pub use loader::{AnyModel, LlamaState, ModelBackend};
-pub use types::GenerateParams;
+pub use types::{GenerateParams, InferConfig};
 
 use once_cell::sync::{Lazy, OnceCell};
 use std::path::PathBuf;
@@ -247,7 +247,7 @@ where
     retry.map_err(|e| InferError::LlmError(format!("CPU fallback failed: {e}")))
 }
 
-async fn prepare_prompt(prompt: &str) -> String {
+async fn prepare_prompt(prompt: &str, system_prompt: Option<&str>) -> String {
     let template = if let Some(t) = *LOADED_TEMPLATE.read().await {
         t
     } else if let Some(ref model_name) = *LOADED_MODEL.read().await {
@@ -255,7 +255,166 @@ async fn prepare_prompt(prompt: &str) -> String {
     } else {
         chat_template::ChatTemplate::Llama3
     };
-    chat_template::ensure_template(&template, prompt)
+    chat_template::ensure_template_with_system(&template, system_prompt, prompt)
+}
+
+/// High-level entry point for loading a GGUF model by file path and running
+/// prompt-templated inference with an explicit [`InferConfig`].
+///
+/// The model's chat template is detected automatically; raw `prompt` and
+/// optional `system_prompt` strings are wrapped internally without requiring
+/// callers to manage template tags.
+#[derive(Debug, Clone)]
+pub struct InferCraft {
+    model_name: String,
+}
+
+impl InferCraft {
+    /// Loads a GGUF model from `model_path` using an automatic thread count.
+    ///
+    /// Expects `<stem>-tokenizer.json` or `tokenizer.json` in the same directory
+    /// as `model_path`.
+    pub async fn load(model_path: impl AsRef<std::path::Path>) -> Result<Self, InferError> {
+        let threads = std::thread::available_parallelism()
+            .map(|n| n.get() as u32)
+            .unwrap_or(4)
+            .min(8);
+        Self::load_with_threads(model_path, threads).await
+    }
+
+    /// Loads a GGUF model from `model_path` using an explicit `threads` count.
+    ///
+    /// Expects `<stem>-tokenizer.json` or `tokenizer.json` in the same directory
+    /// as `model_path`.
+    pub async fn load_with_threads(
+        model_path: impl AsRef<std::path::Path>,
+        threads: u32,
+    ) -> Result<Self, InferError> {
+        let path = model_path.as_ref();
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            set_models_dir(parent.to_path_buf());
+        }
+        let model_name = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                InferError::ModelNotFound(format!("Invalid model path: {}", path.display()))
+            })?
+            .to_string();
+
+        load_model(&model_name, threads).await?;
+        Ok(Self { model_name })
+    }
+
+    /// Returns the resolved model stem name.
+    pub fn model_name(&self) -> &str {
+        &self.model_name
+    }
+
+    /// Generates a complete response for `prompt` and optional `system_prompt`
+    /// using the provided [`InferConfig`].
+    pub async fn generate(
+        &self,
+        prompt: &str,
+        system_prompt: Option<&str>,
+        config: &InferConfig,
+    ) -> Result<String, InferError> {
+        let (text, _) = run_inference_with_config(prompt, system_prompt, config).await?;
+        Ok(text)
+    }
+
+    /// Streams generated tokens to `on_token` for `prompt` and optional `system_prompt`
+    /// using the provided [`InferConfig`], returning the full decoded response.
+    pub async fn generate_streaming(
+        &self,
+        prompt: &str,
+        system_prompt: Option<&str>,
+        config: &InferConfig,
+        on_token: impl Fn(String) + Send + Sync + 'static,
+    ) -> Result<String, InferError> {
+        let (text, _) =
+            run_inference_streaming_with_config(prompt, system_prompt, config, on_token).await?;
+        Ok(text)
+    }
+
+    /// Unloads the active model from memory.
+    pub async fn unload(&self) {
+        unload_model().await;
+    }
+}
+
+/// Runs non-streaming generation using an explicit [`InferConfig`] and optional `system_prompt`.
+pub async fn run_inference_with_config(
+    prompt: &str,
+    system_prompt: Option<&str>,
+    config: &InferConfig,
+) -> Result<(String, usize), InferError> {
+    INTERRUPT.store(false, Ordering::SeqCst);
+    let formatted_prompt = prepare_prompt(prompt, system_prompt).await;
+
+    let mut guard = LLAMA.lock().await;
+    let Some(state) = guard.as_mut() else {
+        return Err(InferError::ModelNotFound("Model not loaded".into()));
+    };
+
+    let result = tokio::task::block_in_place(|| {
+        run_in_pool(|| engine::generate(state, &formatted_prompt, config))
+    });
+    if let Ok(mut act) = LAST_ACTIVITY.lock() {
+        *act = Some(Instant::now());
+    }
+
+    match result {
+        Ok(r) => Ok(r),
+        Err(e) if device::is_oom(&e) => {
+            *guard = None;
+            drop(guard);
+            cpu_fallback(|s| engine::generate(s, &formatted_prompt, config)).await
+        }
+        Err(e) => Err(InferError::LlmError(format!("Generation failed: {e}"))),
+    }
+}
+
+/// Runs streaming generation using an explicit [`InferConfig`] and optional `system_prompt`.
+pub async fn run_inference_streaming_with_config(
+    prompt: &str,
+    system_prompt: Option<&str>,
+    config: &InferConfig,
+    on_token: impl Fn(String) + Send + Sync + 'static,
+) -> Result<(String, usize), InferError> {
+    INTERRUPT.store(false, Ordering::SeqCst);
+    let formatted_prompt = prepare_prompt(prompt, system_prompt).await;
+
+    let mut guard = LLAMA.lock().await;
+    let Some(state) = guard.as_mut() else {
+        return Err(InferError::ModelNotFound("Model not loaded".into()));
+    };
+
+    let result = tokio::task::block_in_place(|| {
+        run_in_pool(|| {
+            engine::generate_streaming(state, &formatted_prompt, config, &on_token, &INTERRUPT)
+        })
+    });
+    if let Ok(mut act) = LAST_ACTIVITY.lock() {
+        *act = Some(Instant::now());
+    }
+
+    match result {
+        Ok(r) => Ok(r),
+        Err(e) if device::is_oom(&e) => {
+            *guard = None;
+            drop(guard);
+            cpu_fallback(|s| {
+                engine::generate_streaming(s, &formatted_prompt, config, &on_token, &INTERRUPT)
+            })
+            .await
+        }
+        Err(_e) if INTERRUPT.load(Ordering::SeqCst) => Err(InferError::Interrupted),
+        Err(e) => Err(InferError::LlmError(format!("Streaming failed: {e}"))),
+    }
 }
 
 /// Runs blocking-style (non-streaming) text generation on the currently loaded model.
@@ -273,9 +432,7 @@ pub async fn run_inference(
     max_context: usize,
     grammar: Option<String>,
 ) -> Result<(String, usize), InferError> {
-    INTERRUPT.store(false, Ordering::SeqCst);
-    let formatted_prompt = prepare_prompt(prompt).await;
-    let params = GenerateParams {
+    let config = InferConfig {
         max_tokens,
         temperature,
         top_p,
@@ -283,28 +440,7 @@ pub async fn run_inference(
         max_context,
         grammar,
     };
-
-    let mut guard = LLAMA.lock().await;
-    let Some(state) = guard.as_mut() else {
-        return Err(InferError::ModelNotFound("Model not loaded".into()));
-    };
-
-    let result = tokio::task::block_in_place(|| {
-        run_in_pool(|| engine::generate(state, &formatted_prompt, &params))
-    });
-    if let Ok(mut act) = LAST_ACTIVITY.lock() {
-        *act = Some(Instant::now());
-    }
-
-    match result {
-        Ok(r) => Ok(r),
-        Err(e) if device::is_oom(&e) => {
-            *guard = None;
-            drop(guard);
-            cpu_fallback(|s| engine::generate(s, &formatted_prompt, &params)).await
-        }
-        Err(e) => Err(InferError::LlmError(format!("Generation failed: {e}"))),
-    }
+    run_inference_with_config(prompt, None, &config).await
 }
 
 /// Runs streaming text generation on the currently loaded model, invoking `on_token`
@@ -325,9 +461,7 @@ pub async fn run_inference_streaming(
     grammar: Option<String>,
     on_token: impl Fn(String) + Send + Sync + 'static,
 ) -> Result<(String, usize), InferError> {
-    INTERRUPT.store(false, Ordering::SeqCst);
-    let formatted_prompt = prepare_prompt(prompt).await;
-    let params = GenerateParams {
+    let config = InferConfig {
         max_tokens,
         temperature,
         top_p,
@@ -335,34 +469,7 @@ pub async fn run_inference_streaming(
         max_context,
         grammar,
     };
-
-    let mut guard = LLAMA.lock().await;
-    let Some(state) = guard.as_mut() else {
-        return Err(InferError::ModelNotFound("Model not loaded".into()));
-    };
-
-    let result = tokio::task::block_in_place(|| {
-        run_in_pool(|| {
-            engine::generate_streaming(state, &formatted_prompt, &params, &on_token, &INTERRUPT)
-        })
-    });
-    if let Ok(mut act) = LAST_ACTIVITY.lock() {
-        *act = Some(Instant::now());
-    }
-
-    match result {
-        Ok(r) => Ok(r),
-        Err(e) if device::is_oom(&e) => {
-            *guard = None;
-            drop(guard);
-            cpu_fallback(|s| {
-                engine::generate_streaming(s, &formatted_prompt, &params, &on_token, &INTERRUPT)
-            })
-            .await
-        }
-        Err(_e) if INTERRUPT.load(Ordering::SeqCst) => Err(InferError::Interrupted),
-        Err(e) => Err(InferError::LlmError(format!("Streaming failed: {e}"))),
-    }
+    run_inference_streaming_with_config(prompt, None, &config, on_token).await
 }
 
 /// Returns `true` if a model is currently loaded in memory.
@@ -485,16 +592,38 @@ mod tests {
         *LOADED_TEMPLATE.write().await = Some(chat_template::ChatTemplate::Chatml);
 
         let raw = "Explain Rust lifetimes";
-        let formatted = prepare_prompt(raw).await;
+        let formatted = prepare_prompt(raw, None).await;
         assert_eq!(
             formatted,
             "<|im_start|>user\nExplain Rust lifetimes<|im_end|>\n<|im_start|>assistant\n"
         );
 
+        let with_system = prepare_prompt(raw, Some("Be concise.")).await;
+        assert_eq!(
+            with_system,
+            "<|im_start|>system\nBe concise.<|im_end|>\n<|im_start|>user\nExplain Rust lifetimes<|im_end|>\n<|im_start|>assistant\n"
+        );
+
         let preformatted = "<|im_start|>system\nCustom<|im_end|>\n<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n";
-        assert_eq!(prepare_prompt(preformatted).await, preformatted);
+        assert_eq!(prepare_prompt(preformatted, Some("Ignored")).await, preformatted);
 
         *LOADED_MODEL.write().await = None;
         *LOADED_TEMPLATE.write().await = None;
+    }
+
+    #[test]
+    fn test_infer_config_defaults() {
+        let cfg = InferConfig::default();
+        assert_eq!(cfg.max_tokens, 512);
+        assert!((cfg.temperature - 0.7).abs() < f64::EPSILON);
+        assert_eq!(cfg.max_context, 2048);
+        assert!(cfg.top_p.is_none());
+        assert!(cfg.grammar.is_none());
+    }
+
+    #[tokio::test]
+    async fn test_infer_craft_rejects_empty_path() {
+        let err = InferCraft::load("").await.unwrap_err();
+        assert!(matches!(err, InferError::ModelNotFound(_)));
     }
 }
