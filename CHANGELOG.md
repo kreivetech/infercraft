@@ -11,14 +11,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- `InferCraft` high-level facade (`InferCraft::load`, `load_with_threads`, `generate`, `generate_streaming`, `model_name`, `unload`) accepting a direct `.gguf` path, raw `prompt`, optional `system_prompt`, and `&InferConfig`.
+- `InferCraft` high-level facade (`InferCraft::load`, `load_with_threads`, `generate`, `generate_streaming`, `model_name`, `close`) accepting a direct `.gguf` path, raw `prompt`, optional `system_prompt`, and `&InferConfig`.
 - `InferConfig` struct with `Debug`, `Clone`, and `Default` implementations (keeping `GenerateParams` as a backward-compatible type alias).
 - `run_inference_with_config` and `run_inference_streaming_with_config` free functions.
 - `chat_template::ensure_template_with_system` helper for system-aware idempotent template injection.
-- Rustdoc documentation across `hardware`, `loader`, and `types` modules for `docs.rs`.
+- `StreamingArch` multi-architecture layer streaming supporting Llama, Qwen2, DeepSeek distillations, Phi-3/4, and Gemma 2/3.
+- Automatic `ModelBackend::clear_cache()` cleanup after every `generate` and `generate_streaming` call via RAII guard.
+- Rustdoc documentation across `hardware`, `loader`, `streaming_llama`, and `types` modules for `docs.rs`.
 
 ### Changed
 
+- Unified all GGUF architectures under zero-copy mmap layer-by-layer streaming by default and removed the `UNEVEN_STREAMING_LAYERS` override.
 - `loader::try_load_on_device` now falls back to `tokenizer.json` in the model directory when `<model_name>-tokenizer.json` is not present, and reports a library-agnostic error message.
 
 ## [0.1.1] - 2026-12-14

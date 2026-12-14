@@ -163,19 +163,30 @@ fn next_token<M: ModelBackend>(
     Ok(lp.sample(&last)?)
 }
 
+struct CacheCleanupGuard<'a, M: ModelBackend> {
+    state: &'a mut LlamaState<M>,
+}
+
+impl<M: ModelBackend> Drop for CacheCleanupGuard<'_, M> {
+    fn drop(&mut self) {
+        self.state.model.clear_cache();
+    }
+}
+
 pub fn generate<M: ModelBackend>(
     state: &mut LlamaState<M>,
     prompt: &str,
     p: &GenerateParams,
 ) -> anyhow::Result<(String, usize)> {
+    let guard = CacheCleanupGuard { state };
     let GenerationSetup { mut tokens, mut generated, mut logits_processor, grammar } =
-        setup_generation(state, prompt, p)?;
+        setup_generation(guard.state, prompt, p)?;
 
     for step in 0..p.max_tokens {
         if INTERRUPT.load(Ordering::SeqCst) { break; }
-        let next = next_token(state, &tokens, &generated, &mut logits_processor, &grammar, p, step)?;
-        if next == state.eos_token { break; }
-        if let Some(token_str) = state.tokenizer.id_to_token(next)
+        let next = next_token(guard.state, &tokens, &generated, &mut logits_processor, &grammar, p, step)?;
+        if next == guard.state.eos_token { break; }
+        if let Some(token_str) = guard.state.tokenizer.id_to_token(next)
             && (token_str == "<|im_end|>" || token_str == "<|eot_id|>" || token_str == "<|end|>" || token_str == "<end_of_turn>" || token_str == "</s>") {
                 break;
             }
@@ -183,7 +194,7 @@ pub fn generate<M: ModelBackend>(
         generated.push(next);
     }
 
-    let text = state.tokenizer
+    let text = guard.state.tokenizer
         .decode(&generated, true)
         .map_err(|e| anyhow::anyhow!("Decode: {e}"))?;
 
@@ -197,23 +208,24 @@ pub fn generate_streaming<M: ModelBackend>(
     on_token: &impl Fn(String),
     cancelled: &std::sync::atomic::AtomicBool,
 ) -> anyhow::Result<(String, usize)> {
+    let guard = CacheCleanupGuard { state };
     let GenerationSetup { mut tokens, mut generated, mut logits_processor, grammar } =
-        setup_generation(state, prompt, p)?;
+        setup_generation(guard.state, prompt, p)?;
 
     let mut prev_text_len: usize = 0;
 
     for step in 0..p.max_tokens {
         if INTERRUPT.load(Ordering::SeqCst) { break; }
-        let next = next_token(state, &tokens, &generated, &mut logits_processor, &grammar, p, step)?;
-        if next == state.eos_token { break; }
-        if let Some(token_str) = state.tokenizer.id_to_token(next)
+        let next = next_token(guard.state, &tokens, &generated, &mut logits_processor, &grammar, p, step)?;
+        if next == guard.state.eos_token { break; }
+        if let Some(token_str) = guard.state.tokenizer.id_to_token(next)
             && (token_str == "<|im_end|>" || token_str == "<|eot_id|>" || token_str == "<|end|>" || token_str == "<end_of_turn>" || token_str == "</s>") {
                 break;
             }
         tokens.push(next);
         generated.push(next);
 
-        if let Ok(full) = state.tokenizer.decode(&generated, true)
+        if let Ok(full) = guard.state.tokenizer.decode(&generated, true)
             && full.len() > prev_text_len && full.is_char_boundary(prev_text_len) {
                 let piece = full[prev_text_len..].to_string();
                 prev_text_len = full.len();
@@ -223,7 +235,7 @@ pub fn generate_streaming<M: ModelBackend>(
             }
     }
 
-    let full_text = state.tokenizer
+    let full_text = guard.state.tokenizer
         .decode(&generated, true)
         .map_err(|e| anyhow::anyhow!("Decode: {e}"))?;
 

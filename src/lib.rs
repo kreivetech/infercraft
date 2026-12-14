@@ -340,8 +340,9 @@ impl InferCraft {
         Ok(text)
     }
 
-    /// Unloads the active model from memory.
-    pub async fn unload(&self) {
+    /// Closes the model session, clears all caches, and immediately releases
+    /// weights and mmap handles back to the operating system.
+    pub async fn close(&self) {
         unload_model().await;
     }
 }
@@ -485,6 +486,9 @@ pub fn loaded_model_name() -> Option<String> {
 /// Unloads the active model from memory and resets the cached template state.
 pub async fn unload_model() {
     let mut guard = LLAMA.lock().await;
+    if let Some(state) = guard.as_mut() {
+        state.model.clear_cache();
+    }
     *guard = None;
     let mut current = LOADED_MODEL.write().await;
     *current = None;

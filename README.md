@@ -12,7 +12,7 @@ Built and maintained by **[Kreive Tech](https://kreive.com.br)**.
 
 ## Features
 
-- **Layer-by-Layer Weight Streaming**: Radically minimizes RAM footprint by keeping only base embeddings, normalization, and a single active transformer block in memory during forward passes via zero-copy `mmap`.
+- **Layer-by-Layer Weight Streaming**: Default across all supported GGUF architectures (Llama, Qwen2, DeepSeek distillations, Gemma 2/3, Phi 3/4) — keeps only base embeddings, norm, output head, and a single active transformer block in memory via zero-copy `mmap`, with automatic KV/mask cache cleanup after every inference.
 - **Hardware-Aware Auto-Calibration**: Introspects dedicated GPUs (NVIDIA VRAM) and integrated GPUs with unified shared memory (Intel Iris, AMD Radeon, Apple Silicon UMA) to calculate optimal GPU offload layers (`gpu_layers`).
 - **Multi-Architecture Support**: Native support for quantized GGUF models across Llama (3/3.1/3.2), Qwen (2/2.5), Gemma (2/3), and Phi (3/4).
 - **Token Streaming & Interruption**: Non-blocking streaming generation with atomic cancellation tokens and sliding context windows.
@@ -74,6 +74,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .await?;
 
     println!("\nComplete response ({} chars).", answer.len());
+
+    // Optionally close immediately to free all remaining memory
+    llm.close().await;
     Ok(())
 }
 ```
