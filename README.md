@@ -16,6 +16,7 @@ Built and maintained by **[Kreive Tech](https://kreive.com.br)**.
 - **Hardware-Aware Auto-Calibration**: Introspects dedicated GPUs (NVIDIA VRAM) and integrated GPUs with unified shared memory (Intel Iris, AMD Radeon, Apple Silicon UMA) to calculate optimal GPU offload layers (`gpu_layers`).
 - **Multi-Architecture Support**: Native support for quantized GGUF models across Llama (3/3.1/3.2), Qwen (2/2.5), Gemma (2/3), and Phi (3/4).
 - **Token Streaming & Interruption**: Non-blocking streaming generation with atomic cancellation tokens and sliding context windows.
+- **Automatic Chat Template Injection**: Automatically detects and applies model-specific prompt tags (Llama 3, ChatML, DeepSeek R1, Gemma 2/3, Phi 3/4) for raw prompts while preserving pre-formatted prompts.
 - **Resource Lifecycle Watchdog**: Automatic model memory unloading based on configurable idle timeouts to return 100% of RAM/VRAM to the operating system.
 
 ---
@@ -26,17 +27,17 @@ Add `infercraft` to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-infercraft = "0.1.0"
+infercraft = "0.1.1"
 ```
 
 ### Hardware Acceleration (Optional Features)
 
 ```toml
 # NVIDIA CUDA acceleration
-infercraft = { version = "0.1.0", features = ["cuda"] }
+infercraft = { version = "0.1.1", features = ["cuda"] }
 
 # Apple Metal acceleration
-infercraft = { version = "0.1.0", features = ["metal"] }
+infercraft = { version = "0.1.1", features = ["metal"] }
 ```
 
 ---
@@ -71,6 +72,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 ```
+
+> **Note:** `run_inference` and `run_inference_streaming` automatically detect the loaded model's chat template and wrap raw prompts before tokenization. If you need a custom system prompt or multi-turn history, format your prompt with `infercraft::chat_template::apply_template` — pre-formatted prompts are passed through without double-wrapping.
 
 ---
 

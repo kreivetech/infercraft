@@ -132,10 +132,18 @@ pub static LLAMA: Lazy<tokio::sync::Mutex<Option<LlamaState<loader::AnyModel>>>>
 
 pub static LOADED_MODEL: Lazy<RwLock<Option<String>>> = Lazy::new(|| RwLock::new(None));
 
+static LOADED_TEMPLATE: Lazy<RwLock<Option<chat_template::ChatTemplate>>> =
+    Lazy::new(|| RwLock::new(None));
+
 pub static INTERRUPT: Lazy<AtomicBool> = Lazy::new(|| AtomicBool::new(false));
 
 pub static MODEL_LOADED: Lazy<AtomicBool> = Lazy::new(|| AtomicBool::new(false));
 
+/// Loads a GGUF model by name into memory using the best available compute device.
+///
+/// Automatically detects and caches the model's [`chat_template::ChatTemplate`]
+/// for subsequent [`run_inference`] and [`run_inference_streaming`] calls, and
+/// starts the idle auto-unload watchdog when configured.
 pub async fn load_model(model_name: &str, threads: u32) -> Result<(), InferError> {
     init_thread_pool(threads);
     {
@@ -166,6 +174,7 @@ pub async fn load_model(model_name: &str, threads: u32) -> Result<(), InferError
 
     let mut current = LOADED_MODEL.write().await;
     *current = Some(model_name.to_string());
+    *LOADED_TEMPLATE.write().await = Some(chat_template::detect_template(model_name));
     MODEL_LOADED.store(true, Ordering::Release);
     tracing::info!("Inference: model '{model_name}' ready on {device_name}");
 
@@ -238,6 +247,23 @@ where
     retry.map_err(|e| InferError::LlmError(format!("CPU fallback failed: {e}")))
 }
 
+async fn prepare_prompt(prompt: &str) -> String {
+    let template = if let Some(t) = *LOADED_TEMPLATE.read().await {
+        t
+    } else if let Some(ref model_name) = *LOADED_MODEL.read().await {
+        chat_template::detect_template(model_name)
+    } else {
+        chat_template::ChatTemplate::Llama3
+    };
+    chat_template::ensure_template(&template, prompt)
+}
+
+/// Runs blocking-style (non-streaming) text generation on the currently loaded model.
+///
+/// Raw prompts are automatically wrapped using the loaded model's detected
+/// [`chat_template::ChatTemplate`]. Prompts that already contain chat template
+/// markers (for example, formatted via [`chat_template::apply_template`]) are
+/// passed through unchanged.
 pub async fn run_inference(
     prompt: &str,
     max_tokens: usize,
@@ -248,6 +274,7 @@ pub async fn run_inference(
     grammar: Option<String>,
 ) -> Result<(String, usize), InferError> {
     INTERRUPT.store(false, Ordering::SeqCst);
+    let formatted_prompt = prepare_prompt(prompt).await;
     let params = GenerateParams {
         max_tokens,
         temperature,
@@ -263,7 +290,7 @@ pub async fn run_inference(
     };
 
     let result = tokio::task::block_in_place(|| {
-        run_in_pool(|| engine::generate(state, prompt, &params))
+        run_in_pool(|| engine::generate(state, &formatted_prompt, &params))
     });
     if let Ok(mut act) = LAST_ACTIVITY.lock() {
         *act = Some(Instant::now());
@@ -274,12 +301,19 @@ pub async fn run_inference(
         Err(e) if device::is_oom(&e) => {
             *guard = None;
             drop(guard);
-            cpu_fallback(|s| engine::generate(s, prompt, &params)).await
+            cpu_fallback(|s| engine::generate(s, &formatted_prompt, &params)).await
         }
         Err(e) => Err(InferError::LlmError(format!("Generation failed: {e}"))),
     }
 }
 
+/// Runs streaming text generation on the currently loaded model, invoking `on_token`
+/// as decoded text pieces become available.
+///
+/// Raw prompts are automatically wrapped using the loaded model's detected
+/// [`chat_template::ChatTemplate`] before tokenization. Prompts that already
+/// contain chat template markers (such as those built with
+/// [`chat_template::apply_template`]) are forwarded without double-wrapping.
 #[allow(clippy::too_many_arguments)]
 pub async fn run_inference_streaming(
     prompt: &str,
@@ -292,6 +326,7 @@ pub async fn run_inference_streaming(
     on_token: impl Fn(String) + Send + Sync + 'static,
 ) -> Result<(String, usize), InferError> {
     INTERRUPT.store(false, Ordering::SeqCst);
+    let formatted_prompt = prepare_prompt(prompt).await;
     let params = GenerateParams {
         max_tokens,
         temperature,
@@ -308,7 +343,7 @@ pub async fn run_inference_streaming(
 
     let result = tokio::task::block_in_place(|| {
         run_in_pool(|| {
-            engine::generate_streaming(state, prompt, &params, &on_token, &INTERRUPT)
+            engine::generate_streaming(state, &formatted_prompt, &params, &on_token, &INTERRUPT)
         })
     });
     if let Ok(mut act) = LAST_ACTIVITY.lock() {
@@ -321,7 +356,7 @@ pub async fn run_inference_streaming(
             *guard = None;
             drop(guard);
             cpu_fallback(|s| {
-                engine::generate_streaming(s, prompt, &params, &on_token, &INTERRUPT)
+                engine::generate_streaming(s, &formatted_prompt, &params, &on_token, &INTERRUPT)
             })
             .await
         }
@@ -330,30 +365,37 @@ pub async fn run_inference_streaming(
     }
 }
 
+/// Returns `true` if a model is currently loaded in memory.
 pub fn is_model_loaded() -> bool {
     MODEL_LOADED.load(Ordering::Acquire)
 }
 
+/// Returns the name of the currently loaded model, if any.
 pub fn loaded_model_name() -> Option<String> {
     LOADED_MODEL.try_read().ok().and_then(|g| g.clone())
 }
 
+/// Unloads the active model from memory and resets the cached template state.
 pub async fn unload_model() {
     let mut guard = LLAMA.lock().await;
     *guard = None;
     let mut current = LOADED_MODEL.write().await;
     *current = None;
+    *LOADED_TEMPLATE.write().await = None;
     MODEL_LOADED.store(false, Ordering::Release);
 }
 
+/// Signals an active generation loop to stop early.
 pub fn interrupt() {
     INTERRUPT.store(true, Ordering::SeqCst);
 }
 
+/// Clears any pending interruption signal.
 pub fn reset_interrupt() {
     INTERRUPT.store(false, Ordering::SeqCst);
 }
 
+/// Returns the name of the compute device hosting the currently loaded model.
 pub fn active_device_name() -> String {
     if let Ok(guard) = LLAMA.try_lock()
         && let Some(state) = guard.as_ref()
@@ -435,5 +477,24 @@ mod tests {
         tokio::time::sleep(tokio::time::Duration::from_millis(1500)).await;
         assert!(!is_model_loaded());
         assert!(loaded_model_name().is_none());
+    }
+
+    #[tokio::test]
+    async fn test_prepare_prompt_injects_template_for_raw_prompt() {
+        *LOADED_MODEL.write().await = Some("smollm2-135m-q4".to_string());
+        *LOADED_TEMPLATE.write().await = Some(chat_template::ChatTemplate::Chatml);
+
+        let raw = "Explain Rust lifetimes";
+        let formatted = prepare_prompt(raw).await;
+        assert_eq!(
+            formatted,
+            "<|im_start|>user\nExplain Rust lifetimes<|im_end|>\n<|im_start|>assistant\n"
+        );
+
+        let preformatted = "<|im_start|>system\nCustom<|im_end|>\n<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n";
+        assert_eq!(prepare_prompt(preformatted).await, preformatted);
+
+        *LOADED_MODEL.write().await = None;
+        *LOADED_TEMPLATE.write().await = None;
     }
 }
