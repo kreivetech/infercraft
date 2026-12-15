@@ -1,4 +1,5 @@
 use regex::Regex;
+use serde::{Deserialize, Serialize};
 
 /// Supported chat prompt template formats for instruction-tuned models.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -94,12 +95,56 @@ pub fn detect_template_from_gguf(
 }
 
 /// A single prior conversation turn used when formatting multi-turn prompts.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChatTurn {
     /// Speaker role, typically `"user"` or `"assistant"`.
     pub role: String,
     /// Message content for this turn.
     pub content: String,
+}
+
+impl ChatTurn {
+    /// Creates a new [`ChatTurn`] with the given `role` and `content`.
+    pub fn new(role: impl Into<String>, content: impl Into<String>) -> Self {
+        Self {
+            role: role.into(),
+            content: content.into(),
+        }
+    }
+}
+
+impl From<&ChatTurn> for ChatTurn {
+    fn from(turn: &ChatTurn) -> Self {
+        turn.clone()
+    }
+}
+
+impl From<(&str, &str)> for ChatTurn {
+    fn from((role, content): (&str, &str)) -> Self {
+        Self::new(role, content)
+    }
+}
+
+impl From<&(&str, &str)> for ChatTurn {
+    fn from((role, content): &(&str, &str)) -> Self {
+        Self::new(*role, *content)
+    }
+}
+
+impl From<(String, String)> for ChatTurn {
+    fn from((role, content): (String, String)) -> Self {
+        Self::new(role, content)
+    }
+}
+
+impl From<&(String, String)> for ChatTurn {
+    fn from((role, content): &(String, String)) -> Self {
+        Self::new(content_role_str(role), content.clone())
+    }
+}
+
+fn content_role_str(role: &str) -> String {
+    role.to_string()
 }
 
 /// Formats a system prompt, optional conversation history, and user message
@@ -249,6 +294,47 @@ pub fn has_template_tags(prompt: &str) -> bool {
     TEMPLATE_MARKERS.iter().any(|marker| prompt.contains(marker))
 }
 
+/// Ensures `prompt`, optional `system` prompt, and conversation `history`
+/// are wrapped with `template` tags if `prompt` is not already formatted.
+///
+/// Role aliases in `history` are normalized (`"human"` -> `"user"`,
+/// `"model"`/`"bot"` -> `"assistant"`), and any `"system"` turn in `history`
+/// is promoted to the system block when `system` is `None`.
+pub fn ensure_template_with_history(
+    template: &ChatTemplate,
+    system: Option<&str>,
+    history: &[ChatTurn],
+    prompt: &str,
+) -> String {
+    if has_template_tags(prompt) {
+        return prompt.to_string();
+    }
+
+    let mut extracted_system: Option<String> = None;
+    let mut normalized = Vec::with_capacity(history.len());
+
+    for turn in history {
+        let role_lower = turn.role.trim().to_lowercase();
+        if role_lower == "system" {
+            if system.is_none() && extracted_system.is_none() && !turn.content.is_empty() {
+                extracted_system = Some(turn.content.clone());
+            }
+            continue;
+        }
+        let role = match role_lower.as_str() {
+            "human" | "user" => "user",
+            "model" | "bot" | "assistant" => "assistant",
+            _ => "user",
+        };
+        normalized.push(ChatTurn::new(role, turn.content.clone()));
+    }
+
+    let effective_system = system
+        .or(extracted_system.as_deref())
+        .unwrap_or("");
+    apply_template(template, effective_system, &normalized, prompt)
+}
+
 /// Ensures `prompt` (and optional `system` prompt) is wrapped with `template` tags
 /// if `prompt` does not already contain known template markers.
 pub fn ensure_template_with_system(
@@ -256,11 +342,7 @@ pub fn ensure_template_with_system(
     system: Option<&str>,
     prompt: &str,
 ) -> String {
-    if has_template_tags(prompt) {
-        prompt.to_string()
-    } else {
-        apply_template(template, system.unwrap_or(""), &[], prompt)
-    }
+    ensure_template_with_history(template, system, &[], prompt)
 }
 
 /// Ensures `prompt` is wrapped with `template` tags if it is not already formatted.
@@ -483,5 +565,19 @@ mod tests {
     #[test]
     fn test_strip_thinking_tokens_unclosed() {
         assert_eq!(strip_thinking_tokens("<think>never closed"), "");
+    }
+
+    #[test]
+    fn test_ensure_template_with_history_normalizes_roles_and_system() {
+        let history = vec![
+            ChatTurn::from(("system", "Be concise.")),
+            ChatTurn::from(("human", "Ping")),
+            ChatTurn::from(("model", "Pong")),
+        ];
+        let out = ensure_template_with_history(&ChatTemplate::Chatml, None, &history, "Next?");
+        assert_eq!(
+            out,
+            "<|im_start|>system\nBe concise.<|im_end|>\n<|im_start|>user\nPing<|im_end|>\n<|im_start|>assistant\nPong<|im_end|>\n<|im_start|>user\nNext?<|im_end|>\n<|im_start|>assistant\n"
+        );
     }
 }

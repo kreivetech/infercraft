@@ -16,6 +16,7 @@ pub mod response_payload;
 pub mod streaming_llama;
 pub mod types;
 
+pub use chat_template::ChatTurn;
 pub use error::{InferError, UnevenError};
 pub use hardware::{GpuInfo, GpuKind, HardwareDetector, HardwareInfo};
 pub use loader::{AnyModel, LlamaState, ModelBackend};
@@ -142,8 +143,8 @@ pub static MODEL_LOADED: Lazy<AtomicBool> = Lazy::new(|| AtomicBool::new(false))
 /// Loads a GGUF model by name into memory using the best available compute device.
 ///
 /// Automatically detects and caches the model's [`chat_template::ChatTemplate`]
-/// for subsequent [`run_inference`] and [`run_inference_streaming`] calls, and
-/// starts the idle auto-unload watchdog when configured.
+/// for subsequent [`InferCraft::generate`] and [`InferCraft::generate_streaming`] calls,
+/// and starts the idle auto-unload watchdog when configured.
 pub async fn load_model(model_name: &str, threads: u32) -> Result<(), InferError> {
     init_thread_pool(threads);
     {
@@ -247,7 +248,11 @@ where
     retry.map_err(|e| InferError::LlmError(format!("CPU fallback failed: {e}")))
 }
 
-async fn prepare_prompt(prompt: &str, system_prompt: Option<&str>) -> String {
+async fn prepare_prompt(
+    prompt: &str,
+    system_prompt: Option<&str>,
+    history: &[ChatTurn],
+) -> String {
     let template = if let Some(t) = *LOADED_TEMPLATE.read().await {
         t
     } else if let Some(ref model_name) = *LOADED_MODEL.read().await {
@@ -255,7 +260,7 @@ async fn prepare_prompt(prompt: &str, system_prompt: Option<&str>) -> String {
     } else {
         chat_template::ChatTemplate::Llama3
     };
-    chat_template::ensure_template_with_system(&template, system_prompt, prompt)
+    chat_template::ensure_template_with_history(&template, system_prompt, history, prompt)
 }
 
 /// High-level entry point for loading a GGUF model by file path and running
@@ -314,29 +319,34 @@ impl InferCraft {
         &self.model_name
     }
 
-    /// Generates a complete response for `prompt` and optional `system_prompt`
-    /// using the provided [`InferConfig`].
+    /// Generates a complete response for `prompt`, optional `system_prompt`,
+    /// and optional conversation `history` using the provided [`InferConfig`].
     pub async fn generate(
         &self,
         prompt: &str,
         system_prompt: Option<&str>,
+        history: Option<&[ChatTurn]>,
         config: &InferConfig,
     ) -> Result<String, InferError> {
-        let (text, _) = run_inference_with_config(prompt, system_prompt, config).await?;
+        let (text, _) =
+            run_inference_internal(prompt, system_prompt, history, config).await?;
         Ok(text)
     }
 
-    /// Streams generated tokens to `on_token` for `prompt` and optional `system_prompt`
-    /// using the provided [`InferConfig`], returning the full decoded response.
+    /// Streams generated tokens to `on_token` for `prompt`, optional `system_prompt`,
+    /// and optional conversation `history` using the provided [`InferConfig`],
+    /// returning the full decoded response.
     pub async fn generate_streaming(
         &self,
         prompt: &str,
         system_prompt: Option<&str>,
+        history: Option<&[ChatTurn]>,
         config: &InferConfig,
         on_token: impl Fn(String) + Send + Sync + 'static,
     ) -> Result<String, InferError> {
         let (text, _) =
-            run_inference_streaming_with_config(prompt, system_prompt, config, on_token).await?;
+            run_inference_streaming_internal(prompt, system_prompt, history, config, on_token)
+                .await?;
         Ok(text)
     }
 
@@ -347,14 +357,14 @@ impl InferCraft {
     }
 }
 
-/// Runs non-streaming generation using an explicit [`InferConfig`] and optional `system_prompt`.
-pub async fn run_inference_with_config(
+async fn run_inference_internal(
     prompt: &str,
     system_prompt: Option<&str>,
+    history: Option<&[ChatTurn]>,
     config: &InferConfig,
 ) -> Result<(String, usize), InferError> {
     INTERRUPT.store(false, Ordering::SeqCst);
-    let formatted_prompt = prepare_prompt(prompt, system_prompt).await;
+    let formatted_prompt = prepare_prompt(prompt, system_prompt, history.unwrap_or(&[])).await;
 
     let mut guard = LLAMA.lock().await;
     let Some(state) = guard.as_mut() else {
@@ -379,15 +389,15 @@ pub async fn run_inference_with_config(
     }
 }
 
-/// Runs streaming generation using an explicit [`InferConfig`] and optional `system_prompt`.
-pub async fn run_inference_streaming_with_config(
+async fn run_inference_streaming_internal(
     prompt: &str,
     system_prompt: Option<&str>,
+    history: Option<&[ChatTurn]>,
     config: &InferConfig,
     on_token: impl Fn(String) + Send + Sync + 'static,
 ) -> Result<(String, usize), InferError> {
     INTERRUPT.store(false, Ordering::SeqCst);
-    let formatted_prompt = prepare_prompt(prompt, system_prompt).await;
+    let formatted_prompt = prepare_prompt(prompt, system_prompt, history.unwrap_or(&[])).await;
 
     let mut guard = LLAMA.lock().await;
     let Some(state) = guard.as_mut() else {
@@ -416,63 +426,6 @@ pub async fn run_inference_streaming_with_config(
         Err(_e) if INTERRUPT.load(Ordering::SeqCst) => Err(InferError::Interrupted),
         Err(e) => Err(InferError::LlmError(format!("Streaming failed: {e}"))),
     }
-}
-
-/// Runs blocking-style (non-streaming) text generation on the currently loaded model.
-///
-/// Raw prompts are automatically wrapped using the loaded model's detected
-/// [`chat_template::ChatTemplate`]. Prompts that already contain chat template
-/// markers (for example, formatted via [`chat_template::apply_template`]) are
-/// passed through unchanged.
-pub async fn run_inference(
-    prompt: &str,
-    max_tokens: usize,
-    temperature: f64,
-    top_p: Option<f64>,
-    repeat_penalty: f32,
-    max_context: usize,
-    grammar: Option<String>,
-) -> Result<(String, usize), InferError> {
-    let config = InferConfig {
-        max_tokens,
-        temperature,
-        top_p,
-        repeat_penalty,
-        max_context,
-        grammar,
-        ..Default::default()
-    };
-    run_inference_with_config(prompt, None, &config).await
-}
-
-/// Runs streaming text generation on the currently loaded model, invoking `on_token`
-/// as decoded text pieces become available.
-///
-/// Raw prompts are automatically wrapped using the loaded model's detected
-/// [`chat_template::ChatTemplate`] before tokenization. Prompts that already
-/// contain chat template markers (such as those built with
-/// [`chat_template::apply_template`]) are forwarded without double-wrapping.
-#[allow(clippy::too_many_arguments)]
-pub async fn run_inference_streaming(
-    prompt: &str,
-    max_tokens: usize,
-    temperature: f64,
-    top_p: Option<f64>,
-    repeat_penalty: f32,
-    max_context: usize,
-    grammar: Option<String>,
-    on_token: impl Fn(String) + Send + Sync + 'static,
-) -> Result<(String, usize), InferError> {
-    let config = InferConfig {
-        max_tokens,
-        temperature,
-        top_p,
-        repeat_penalty,
-        max_context,
-        grammar,
-        ..Default::default()
-    };
-    run_inference_streaming_with_config(prompt, None, &config, on_token).await
 }
 
 /// Returns `true` if a model is currently loaded in memory.
@@ -598,20 +551,27 @@ mod tests {
         *LOADED_TEMPLATE.write().await = Some(chat_template::ChatTemplate::Chatml);
 
         let raw = "Explain Rust lifetimes";
-        let formatted = prepare_prompt(raw, None).await;
+        let formatted = prepare_prompt(raw, None, &[]).await;
         assert_eq!(
             formatted,
             "<|im_start|>user\nExplain Rust lifetimes<|im_end|>\n<|im_start|>assistant\n"
         );
 
-        let with_system = prepare_prompt(raw, Some("Be concise.")).await;
+        let with_system = prepare_prompt(raw, Some("Be concise."), &[]).await;
         assert_eq!(
             with_system,
             "<|im_start|>system\nBe concise.<|im_end|>\n<|im_start|>user\nExplain Rust lifetimes<|im_end|>\n<|im_start|>assistant\n"
         );
 
+        let history = vec![ChatTurn::from(("user", "Hi")), ChatTurn::from(("assistant", "Hello!"))];
+        let with_history = prepare_prompt(raw, None, &history).await;
+        assert_eq!(
+            with_history,
+            "<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\nHello!<|im_end|>\n<|im_start|>user\nExplain Rust lifetimes<|im_end|>\n<|im_start|>assistant\n"
+        );
+
         let preformatted = "<|im_start|>system\nCustom<|im_end|>\n<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n";
-        assert_eq!(prepare_prompt(preformatted, Some("Ignored")).await, preformatted);
+        assert_eq!(prepare_prompt(preformatted, Some("Ignored"), &history).await, preformatted);
 
         *LOADED_MODEL.write().await = None;
         *LOADED_TEMPLATE.write().await = None;

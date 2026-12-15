@@ -50,7 +50,7 @@ infercraft = { version = "0.2.0", features = ["metal"] }
 Point `InferCraft::load` directly at your `.gguf` file (with `<stem>-tokenizer.json` or `tokenizer.json` in the same directory) and pass raw `prompt` / `system_prompt` strings — chat template tags are injected automatically.
 
 ```rust
-use infercraft::{InferConfig, InferCraft};
+use infercraft::{ChatTurn, InferConfig, InferCraft};
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -65,15 +65,26 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         ..Default::default()
     };
 
-    // Stream tokens in real time with optional system prompt
+    // Stream tokens in real time with optional system prompt and no history
     let answer = llm
         .generate_streaming(
             "Explain quantum computing in one short sentence.",
             Some("You are a concise technical assistant."),
+            None,
             &config,
             |token| print!("{}", token),
         )
         .await?;
+
+    // Multi-turn conversation using the same generate / generate_streaming methods
+    let history = vec![
+        ChatTurn::from(("user", "Hi, my name is Ana.")),
+        ChatTurn::from(("assistant", "Hello Ana! How can I help?")),
+    ];
+    let follow_up = llm
+        .generate("What is my name?", Some("Be brief."), Some(&history), &config)
+        .await?;
+    println!("\nFollow-up: {}", follow_up);
 
     println!("\nComplete response ({} chars).", answer.len());
 
@@ -83,7 +94,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-> **Note:** `InferCraft::generate` and `InferCraft::generate_streaming` (as well as `run_inference` / `run_inference_streaming`) automatically inject the loaded model's chat template tags for raw prompts. Pre-formatted prompts built with `infercraft::chat_template::apply_template` are passed through without double-wrapping.
+> **Note:** `InferCraft::generate` and `InferCraft::generate_streaming` automatically inject the loaded model's chat template tags for raw prompts, optional `system_prompt`, and optional `history`. Pre-formatted prompts built with `infercraft::chat_template::apply_template` are passed through without double-wrapping.
 
 ---
 
