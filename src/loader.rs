@@ -120,6 +120,7 @@ fn try_load_on_device_with_template(
         .or_else(|| tokenizer.token_to_id("<|end|>"))
         .or_else(|| tokenizer.token_to_id("<end_of_turn>"))
         .or_else(|| tokenizer.token_to_id("<｜end▁of▁sentence｜>"))
+        .or_else(|| tokenizer.token_to_id("<|endoftext|>"))
         .or_else(|| tokenizer.token_to_id("<eos>"))
         .or_else(|| tokenizer.token_to_id("</s>"))
         .unwrap_or(128009);

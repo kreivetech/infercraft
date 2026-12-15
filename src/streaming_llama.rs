@@ -21,16 +21,19 @@ pub enum StreamingArch {
     Phi3,
     /// Google Gemma / Gemma 2 / Gemma 3 with zero-centered RMSNorm and GeGLU.
     Gemma,
+    /// Zhipu AI / Z.ai GLM-4 and GLM-Z1 (with optional post-norms and fused MLP).
+    Glm4,
 }
 
 impl StreamingArch {
     /// Maps a GGUF `general.architecture` string to a [`StreamingArch`].
     pub fn from_gguf_arch(arch: &str) -> Self {
         match arch {
-            "qwen2" | "qwen" => Self::Qwen2,
-            "qwen3" => Self::Qwen3,
+            "qwen2" | "qwen" | "qwen2moe" => Self::Qwen2,
+            "qwen3" | "qwen3moe" => Self::Qwen3,
             "phi3" | "phi4" => Self::Phi3,
             "gemma" | "gemma2" | "gemma3" => Self::Gemma,
+            "glm4" | "glm4moe" | "chatglm" => Self::Glm4,
             _ => Self::Llama,
         }
     }
@@ -141,6 +144,64 @@ enum FfnProj {
         up: QMatMul,
         down: QMatMul,
     },
+    Moe(MoeFfn),
+}
+
+struct MoeFfn {
+    gate_inp: QMatMul,
+    gate_exps: Tensor,
+    up_exps: Tensor,
+    down_exps: Tensor,
+    shared_expert: Option<(QMatMul, QMatMul, QMatMul)>,
+    top_k: usize,
+}
+
+impl MoeFfn {
+    fn forward(&self, x: &Tensor) -> Result<Tensor> {
+        let (b_sz, seq_len, hidden) = x.dims3()?;
+        let n_tokens = b_sz * seq_len;
+        let x_flat = x.reshape((n_tokens, hidden))?;
+
+        let router_logits = self.gate_inp.forward(&x_flat)?.to_dtype(DType::F32)?;
+        let probs = candle_nn::ops::softmax_last_dim(&router_logits)?;
+        let probs_vec = probs.to_vec2::<f32>()?;
+
+        let mut token_outputs = Vec::with_capacity(n_tokens);
+        for (t, row) in probs_vec.iter().enumerate() {
+            let mut indexed: Vec<(usize, f32)> = row.iter().copied().enumerate().collect();
+            indexed.sort_by(|a, b| b.1.total_cmp(&a.1));
+            indexed.truncate(self.top_k);
+
+            let weight_sum: f32 = indexed.iter().map(|(_, w)| *w).sum::<f32>().max(1e-9);
+            let x_tok = x_flat.i(t..t + 1)?;
+            let mut acc = Tensor::zeros((1, hidden), x.dtype(), x.device())?;
+
+            for (exp_idx, raw_w) in indexed {
+                let weight = (raw_w / weight_sum) as f64;
+                let g_w = self.gate_exps.i(exp_idx)?;
+                let u_w = self.up_exps.i(exp_idx)?;
+                let d_w = self.down_exps.i(exp_idx)?;
+
+                let gate = x_tok.matmul(&g_w.t()?)?;
+                let up = x_tok.matmul(&u_w.t()?)?;
+                let act = candle_nn::ops::silu(&gate)?.broadcast_mul(&up)?;
+                let exp_out = act.matmul(&d_w.t()?)?;
+                acc = (acc + (exp_out * weight)?)?;
+            }
+            token_outputs.push(acc);
+        }
+
+        let mut out = Tensor::cat(&token_outputs, 0)?;
+        if let Some((sg, su, sd)) = &self.shared_expert {
+            let gate = sg.forward(&x_flat)?;
+            let up = su.forward(&x_flat)?;
+            let act = candle_nn::ops::silu(&gate)?.broadcast_mul(&up)?;
+            let shared_out = sd.forward(&act)?;
+            out = (out + shared_out)?;
+        }
+
+        out.reshape((b_sz, seq_len, hidden))
+    }
 }
 
 /// Transient weights for a single transformer block loaded on-demand from mmap.
@@ -289,6 +350,7 @@ impl StreamingLayerWeights {
                 let act = candle_nn::ops::silu(&gate)?.broadcast_mul(&val)?;
                 down.forward(&act)?
             }
+            FfnProj::Moe(moe) => moe.forward(&ffn_in)?,
         };
         if let Some(post_norm) = &self.post_ffn_norm {
             y = post_norm.forward(&y)?;
@@ -319,6 +381,7 @@ pub struct StreamingLlamaWeights {
     attn_logit_softcapping: Option<f64>,
     final_logit_softcapping: Option<f64>,
     sliding_window_pattern: Option<usize>,
+    expert_used_count: usize,
     rope_is_neox: bool,
     rms_norm_eps: f64,
     cos: Tensor,
@@ -396,6 +459,10 @@ impl StreamingLlamaWeights {
         } else {
             None
         };
+        let expert_used_count = md_get("expert_used_count")
+            .and_then(|v| v.to_u32())
+            .map(|v| v as usize)
+            .unwrap_or(2);
         let (cos_local, sin_local) = if sliding_window_pattern.is_some() {
             let local_base = md_get("rope.freq_base_local")
                 .and_then(|v| v.to_f32())
@@ -459,6 +526,7 @@ impl StreamingLlamaWeights {
             attn_logit_softcapping,
             final_logit_softcapping,
             sliding_window_pattern,
+            expert_used_count,
             rope_is_neox,
             rms_norm_eps,
             cos,
@@ -513,7 +581,7 @@ impl StreamingLlamaWeights {
                 self.content
                     .tensor(&mut cursor, &format!("{prefix}.attn_v.weight"), &self.device)?,
             )?;
-            let (bq, bk, bv) = if self.arch == StreamingArch::Qwen2 {
+            let (bq, bk, bv) = if matches!(self.arch, StreamingArch::Qwen2 | StreamingArch::Glm4) {
                 (
                     self.load_optional_tensor(&mut cursor, &format!("{prefix}.attn_q.bias")),
                     self.load_optional_tensor(&mut cursor, &format!("{prefix}.attn_k.bias")),
@@ -536,7 +604,7 @@ impl StreamingLlamaWeights {
             &self.device,
             self.zero_centered_norm,
         )?;
-        let post_attention_norm = if self.arch == StreamingArch::Gemma {
+        let post_attention_norm = if matches!(self.arch, StreamingArch::Gemma | StreamingArch::Glm4) {
             self.load_optional_norm(&mut cursor, &format!("{prefix}.post_attention_norm.weight"))
         } else {
             None
@@ -550,7 +618,56 @@ impl StreamingLlamaWeights {
             (None, None)
         };
 
-        let ffn = if self.arch == StreamingArch::Phi3 {
+        let ffn = if let Ok(gate_inp_qt) =
+            self.content
+                .tensor(&mut cursor, &format!("{prefix}.ffn_gate_inp.weight"), &self.device)
+        {
+            let gate_inp = QMatMul::from_qtensor(gate_inp_qt)?;
+            let gate_exps = self
+                .content
+                .tensor(&mut cursor, &format!("{prefix}.ffn_gate_exps.weight"), &self.device)?
+                .dequantize(&self.device)?;
+            let up_exps = self
+                .content
+                .tensor(&mut cursor, &format!("{prefix}.ffn_up_exps.weight"), &self.device)?
+                .dequantize(&self.device)?;
+            let down_exps = self
+                .content
+                .tensor(&mut cursor, &format!("{prefix}.ffn_down_exps.weight"), &self.device)?
+                .dequantize(&self.device)?;
+
+            let shared_expert = if let (Ok(sg), Ok(su), Ok(sd)) = (
+                self.content
+                    .tensor(&mut cursor, &format!("{prefix}.ffn_gate_shexp.weight"), &self.device),
+                self.content
+                    .tensor(&mut cursor, &format!("{prefix}.ffn_up_shexp.weight"), &self.device),
+                self.content
+                    .tensor(&mut cursor, &format!("{prefix}.ffn_down_shexp.weight"), &self.device),
+            ) {
+                Some((
+                    QMatMul::from_qtensor(sg)?,
+                    QMatMul::from_qtensor(su)?,
+                    QMatMul::from_qtensor(sd)?,
+                ))
+            } else {
+                None
+            };
+
+            FfnProj::Moe(MoeFfn {
+                gate_inp,
+                gate_exps,
+                up_exps,
+                down_exps,
+                shared_expert,
+                top_k: self.expert_used_count,
+            })
+        } else if self.arch == StreamingArch::Phi3
+            || (self.arch == StreamingArch::Glm4
+                && self
+                    .content
+                    .tensor(&mut cursor, &format!("{prefix}.ffn_gate.weight"), &self.device)
+                    .is_err())
+        {
             let up = QMatMul::from_qtensor(
                 self.content
                     .tensor(&mut cursor, &format!("{prefix}.ffn_up.weight"), &self.device)?,
@@ -588,7 +705,7 @@ impl StreamingLlamaWeights {
             &self.device,
             self.zero_centered_norm,
         )?;
-        let post_ffn_norm = if self.arch == StreamingArch::Gemma {
+        let post_ffn_norm = if matches!(self.arch, StreamingArch::Gemma | StreamingArch::Glm4) {
             self.load_optional_norm(&mut cursor, &format!("{prefix}.post_ffw_norm.weight"))
         } else {
             None
@@ -701,7 +818,42 @@ mod tests {
         assert_eq!(StreamingArch::from_gguf_arch("gemma"), StreamingArch::Gemma);
         assert_eq!(StreamingArch::from_gguf_arch("gemma2"), StreamingArch::Gemma);
         assert_eq!(StreamingArch::from_gguf_arch("gemma3"), StreamingArch::Gemma);
+        assert_eq!(StreamingArch::from_gguf_arch("glm4"), StreamingArch::Glm4);
+        assert_eq!(StreamingArch::from_gguf_arch("glm4moe"), StreamingArch::Glm4);
+        assert_eq!(StreamingArch::from_gguf_arch("qwen3moe"), StreamingArch::Qwen3);
         assert_eq!(StreamingArch::from_gguf_arch("deepseek"), StreamingArch::Llama);
+    }
+
+    #[test]
+    fn test_moe_ffn_forward_routes_top_k() -> Result<()> {
+        let dev = Device::Cpu;
+        let hidden = 4;
+        let interm = 2;
+        let num_experts = 2;
+
+        let router_t = Tensor::new(&[[10.0f32, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 0.0]], &dev)?;
+        let gate_inp = QMatMul::from_qtensor(QTensor::quantize(
+            &router_t,
+            candle_core::quantized::GgmlDType::F32,
+        )?)?;
+
+        let gate_exps = Tensor::ones((num_experts, interm, hidden), DType::F32, &dev)?;
+        let up_exps = Tensor::ones((num_experts, interm, hidden), DType::F32, &dev)?;
+        let down_exps = Tensor::ones((num_experts, hidden, interm), DType::F32, &dev)?;
+
+        let moe = MoeFfn {
+            gate_inp,
+            gate_exps,
+            up_exps,
+            down_exps,
+            shared_expert: None,
+            top_k: 1,
+        };
+
+        let x = Tensor::ones((1, 2, hidden), DType::F32, &dev)?;
+        let out = moe.forward(&x)?;
+        assert_eq!(out.dims3()?, (1, 2, hidden));
+        Ok(())
     }
 
     #[test]

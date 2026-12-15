@@ -13,6 +13,8 @@ pub enum ChatTemplate {
     Gemma3,
     /// Microsoft Phi-3 / Phi-4 role-tag format.
     Phi3,
+    /// Zhipu AI / Z.ai GLM-4 and GLM-Z1 format (`[gMASK]<sop>`).
+    Glm4,
 }
 
 const TEMPLATE_MARKERS: &[&str] = &[
@@ -24,6 +26,7 @@ const TEMPLATE_MARKERS: &[&str] = &[
     "<start_of_turn>",
     "<｜User｜>",
     "<｜begin▁of▁sentence｜>",
+    "[gMASK]<sop>",
 ];
 
 /// Infers the appropriate [`ChatTemplate`] from a model identifier or filename.
@@ -41,6 +44,8 @@ pub fn detect_template(model_id: &str) -> ChatTemplate {
         ChatTemplate::Gemma3
     } else if id.starts_with("phi") {
         ChatTemplate::Phi3
+    } else if id.starts_with("glm") || id.starts_with("chatglm") {
+        ChatTemplate::Glm4
     } else {
         ChatTemplate::Llama3
     }
@@ -69,6 +74,9 @@ pub fn detect_template_from_gguf(
         if tpl.contains("<|im_start|>") {
             return ChatTemplate::Chatml;
         }
+        if tpl.contains("[gMASK]<sop>") {
+            return ChatTemplate::Glm4;
+        }
     }
 
     if model_id.to_lowercase().starts_with("deepseek") {
@@ -79,6 +87,7 @@ pub fn detect_template_from_gguf(
         "qwen2" | "qwen3" | "qwen" => ChatTemplate::Chatml,
         "gemma" | "gemma2" | "gemma3" => ChatTemplate::Gemma3,
         "phi3" | "phi4" => ChatTemplate::Phi3,
+        "glm4" | "chatglm" => ChatTemplate::Glm4,
         _ => detect_template(model_id),
     }
 }
@@ -213,6 +222,22 @@ pub fn apply_template(
                 }
             }
             prompt.push_str(&format!("<|user|>\n{}<|end|>\n<|assistant|>\n", user));
+            prompt
+        }
+
+        ChatTemplate::Glm4 => {
+            let mut prompt = String::from("[gMASK]<sop>");
+            if !system.is_empty() {
+                prompt.push_str(&format!("<|system|>\n{}", system));
+            }
+            for turn in history {
+                if turn.role == "user" {
+                    prompt.push_str(&format!("<|user|>\n{}", turn.content));
+                } else {
+                    prompt.push_str(&format!("<|assistant|>\n{}", turn.content));
+                }
+            }
+            prompt.push_str(&format!("<|user|>\n{}<|assistant|>\n", user));
             prompt
         }
     }
@@ -380,6 +405,14 @@ mod tests {
         assert_eq!(
             apply_template(&ChatTemplate::Phi3, "", &[], "Hi"),
             "<|user|>\nHi<|end|>\n<|assistant|>\n"
+        );
+        assert_eq!(
+            apply_template(&ChatTemplate::Glm4, "", &[], "Hi"),
+            "[gMASK]<sop><|user|>\nHi<|assistant|>\n"
+        );
+        assert_eq!(
+            apply_template(&ChatTemplate::Glm4, "Sys", &[], "Hi"),
+            "[gMASK]<sop><|system|>\nSys<|user|>\nHi<|assistant|>\n"
         );
     }
 

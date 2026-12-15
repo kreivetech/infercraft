@@ -11,7 +11,14 @@ use super::INTERRUPT;
 fn is_stop_token(token_str: &str) -> bool {
     matches!(
         token_str,
-        "<|im_end|>" | "<|eot_id|>" | "<|end|>" | "<end_of_turn>" | "<｜end▁of▁sentence｜>" | "</s>"
+        "<|im_end|>"
+            | "<|eot_id|>"
+            | "<|end|>"
+            | "<end_of_turn>"
+            | "<｜end▁of▁sentence｜>"
+            | "<|observation|>"
+            | "<|endoftext|>"
+            | "</s>"
     )
 }
 
