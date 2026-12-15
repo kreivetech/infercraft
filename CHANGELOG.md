@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.1] - 2026-12-15
+
+### Added
+
+- Pure-Rust `wgpu` compute backend (`features = ["wgpu"]` / `features = ["igpu"]`) in `src/wgpu_backend.rs` with a WGSL `matmul_nt` shader, allowing Intel, AMD, and other Vulkan/DX12/Metal iGPUs to execute dequantized linear projections (`LinearProj::Wgpu`) instead of falling back solely to CPU.
+
 ## [0.3.0] - 2026-12-15
 
 ### Changed

@@ -125,33 +125,101 @@ fn masked_fill(on_false: &Tensor, mask: &Tensor, on_true: &Tensor) -> Result<Ten
     Ok(m)
 }
 
+enum LinearProj {
+    Candle(QMatMul),
+    #[cfg(feature = "wgpu")]
+    Wgpu {
+        ctx: Arc<crate::wgpu_backend::WgpuContext>,
+        weight_f32: Vec<f32>,
+        out_dim: usize,
+        in_dim: usize,
+    },
+}
+
+impl LinearProj {
+    #[cfg(feature = "wgpu")]
+    fn from_qtensor_with_wgpu(
+        qt: QTensor,
+        wgpu_ctx: Option<&Arc<crate::wgpu_backend::WgpuContext>>,
+    ) -> Result<Self> {
+        if let Some(ctx) = wgpu_ctx
+            && qt.rank() == 2
+        {
+            let w = qt.dequantize(&Device::Cpu)?.to_dtype(DType::F32)?;
+            let (out_dim, in_dim) = w.dims2()?;
+            let weight_f32 = w.flatten_all()?.to_vec1::<f32>()?;
+            return Ok(Self::Wgpu {
+                ctx: Arc::clone(ctx),
+                weight_f32,
+                out_dim,
+                in_dim,
+            });
+        }
+        Ok(Self::Candle(QMatMul::from_qtensor(qt)?))
+    }
+
+    #[cfg(not(feature = "wgpu"))]
+    fn from_qtensor(qt: QTensor) -> Result<Self> {
+        Ok(Self::Candle(QMatMul::from_qtensor(qt)?))
+    }
+
+    fn forward(&self, x: &Tensor) -> Result<Tensor> {
+        match self {
+            Self::Candle(q) => q.forward(x),
+            #[cfg(feature = "wgpu")]
+            Self::Wgpu {
+                ctx,
+                weight_f32,
+                out_dim,
+                in_dim,
+            } => {
+                let dims = x.dims();
+                let m = x.elem_count() / *in_dim;
+                let a_vec = x
+                    .reshape((m, *in_dim))?
+                    .to_dtype(DType::F32)?
+                    .flatten_all()?
+                    .to_vec1::<f32>()?;
+                let out_vec = ctx
+                    .matmul_nt(&a_vec, weight_f32, m, *out_dim, *in_dim)
+                    .map_err(|e| candle_core::Error::Msg(e.to_string()))?;
+                let mut out_dims = dims.to_vec();
+                if let Some(last) = out_dims.last_mut() {
+                    *last = *out_dim;
+                }
+                Tensor::from_vec(out_vec, out_dims.as_slice(), x.device())?.to_dtype(x.dtype())
+            }
+        }
+    }
+}
+
 enum QkvProj {
     Separate {
-        wq: QMatMul,
-        wk: QMatMul,
-        wv: QMatMul,
+        wq: LinearProj,
+        wk: LinearProj,
+        wv: LinearProj,
         bq: Option<Tensor>,
         bk: Option<Tensor>,
         bv: Option<Tensor>,
     },
-    Fused(QMatMul),
+    Fused(LinearProj),
     Mla(MlaProj),
 }
 
 enum MlaQueryProj {
-    Direct(QMatMul),
+    Direct(LinearProj),
     Lora {
-        q_a_proj: QMatMul,
+        q_a_proj: LinearProj,
         q_a_norm: LayerNorm,
-        q_b_proj: QMatMul,
+        q_b_proj: LinearProj,
     },
 }
 
 struct MlaProj {
     q_proj: MlaQueryProj,
-    kv_a_proj: QMatMul,
+    kv_a_proj: LinearProj,
     kv_a_norm: LayerNorm,
-    kv_b_proj: QMatMul,
+    kv_b_proj: LinearProj,
     kv_lora_rank: usize,
     qk_nope_dim: usize,
     qk_rope_dim: usize,
@@ -216,24 +284,24 @@ impl MlaProj {
 
 enum FfnProj {
     Separate {
-        w1: QMatMul,
-        w2: QMatMul,
-        w3: QMatMul,
+        w1: LinearProj,
+        w2: LinearProj,
+        w3: LinearProj,
         use_gelu: bool,
     },
     FusedGateUp {
-        up: QMatMul,
-        down: QMatMul,
+        up: LinearProj,
+        down: LinearProj,
     },
     Moe(MoeFfn),
 }
 
 struct MoeFfn {
-    gate_inp: QMatMul,
+    gate_inp: LinearProj,
     gate_exps: Tensor,
     up_exps: Tensor,
     down_exps: Tensor,
-    shared_expert: Option<(QMatMul, QMatMul, QMatMul)>,
+    shared_expert: Option<(LinearProj, LinearProj, LinearProj)>,
     top_k: usize,
 }
 
@@ -288,7 +356,7 @@ impl MoeFfn {
 /// Transient weights for a single transformer block loaded on-demand from mmap.
 pub struct StreamingLayerWeights {
     qkv: QkvProj,
-    attention_wo: QMatMul,
+    attention_wo: LinearProj,
     attention_norm: LayerNorm,
     post_attention_norm: Option<LayerNorm>,
     q_norm: Option<LayerNorm>,
@@ -483,7 +551,9 @@ pub struct StreamingLlamaWeights {
     tok_embeddings: candle_nn::Embedding,
     embedding_scale: Option<f64>,
     norm: LayerNorm,
-    output: QMatMul,
+    output: LinearProj,
+    #[cfg(feature = "wgpu")]
+    wgpu_ctx: Option<Arc<crate::wgpu_backend::WgpuContext>>,
     block_count: usize,
     context_length: usize,
     head_dim: usize,
@@ -649,10 +719,21 @@ impl StreamingLlamaWeights {
             zero_centered_norm,
         )?;
 
-        let output = match content.tensor(&mut cursor, "output.weight", device) {
-            Ok(tensor) => QMatMul::from_qtensor(tensor)?,
-            Err(_) => QMatMul::from_qtensor(tok_embeddings_q)?,
+        #[cfg(feature = "wgpu")]
+        let wgpu_ctx = if device.is_cpu() {
+            crate::wgpu_backend::WgpuContext::global()
+        } else {
+            None
         };
+
+        let output_qt = match content.tensor(&mut cursor, "output.weight", device) {
+            Ok(tensor) => tensor,
+            Err(_) => tok_embeddings_q,
+        };
+        #[cfg(feature = "wgpu")]
+        let output = LinearProj::from_qtensor_with_wgpu(output_qt, wgpu_ctx.as_ref())?;
+        #[cfg(not(feature = "wgpu"))]
+        let output = LinearProj::from_qtensor(output_qt)?;
 
         let kv_caches = vec![None; block_count];
 
@@ -665,6 +746,8 @@ impl StreamingLlamaWeights {
             embedding_scale,
             norm,
             output,
+            #[cfg(feature = "wgpu")]
+            wgpu_ctx,
             block_count,
             context_length,
             head_dim,
@@ -712,13 +795,24 @@ impl StreamingLlamaWeights {
             })
     }
 
+    fn make_linear(&self, qt: QTensor) -> Result<LinearProj> {
+        #[cfg(feature = "wgpu")]
+        {
+            LinearProj::from_qtensor_with_wgpu(qt, self.wgpu_ctx.as_ref())
+        }
+        #[cfg(not(feature = "wgpu"))]
+        {
+            LinearProj::from_qtensor(qt)
+        }
+    }
+
     /// Loads the weights for a single transformer block `layer_idx` from the mmap.
     pub fn load_layer(&self, layer_idx: usize) -> Result<StreamingLayerWeights> {
         let prefix = format!("blk.{layer_idx}");
         let mut cursor = Cursor::new(&self.mmap[..]);
 
         let qkv = if self.arch == StreamingArch::Phi3 {
-            let qkv_w = QMatMul::from_qtensor(
+            let qkv_w = self.make_linear(
                 self.content
                     .tensor(&mut cursor, &format!("{prefix}.attn_qkv.weight"), &self.device)?,
             )?;
@@ -729,7 +823,7 @@ impl StreamingLlamaWeights {
                 &format!("{prefix}.attn_q_a.weight"),
                 &self.device,
             ) {
-                let q_a_proj = QMatMul::from_qtensor(q_a_qt)?;
+                let q_a_proj = self.make_linear(q_a_qt)?;
                 let q_a_norm = LayerNorm::from_qtensor(
                     self.content.tensor(
                         &mut cursor,
@@ -740,7 +834,7 @@ impl StreamingLlamaWeights {
                     &self.device,
                     false,
                 )?;
-                let q_b_proj = QMatMul::from_qtensor(self.content.tensor(
+                let q_b_proj = self.make_linear(self.content.tensor(
                     &mut cursor,
                     &format!("{prefix}.attn_q_b.weight"),
                     &self.device,
@@ -751,7 +845,7 @@ impl StreamingLlamaWeights {
                     q_b_proj,
                 }
             } else {
-                let q_w = QMatMul::from_qtensor(self.content.tensor(
+                let q_w = self.make_linear(self.content.tensor(
                     &mut cursor,
                     &format!("{prefix}.attn_q.weight"),
                     &self.device,
@@ -759,7 +853,7 @@ impl StreamingLlamaWeights {
                 MlaQueryProj::Direct(q_w)
             };
 
-            let kv_a_proj = QMatMul::from_qtensor(self.content.tensor(
+            let kv_a_proj = self.make_linear(self.content.tensor(
                 &mut cursor,
                 &format!("{prefix}.attn_kv_a_mqa.weight"),
                 &self.device,
@@ -774,7 +868,7 @@ impl StreamingLlamaWeights {
                 &self.device,
                 false,
             )?;
-            let kv_b_proj = QMatMul::from_qtensor(self.content.tensor(
+            let kv_b_proj = self.make_linear(self.content.tensor(
                 &mut cursor,
                 &format!("{prefix}.attn_kv_b.weight"),
                 &self.device,
@@ -791,15 +885,15 @@ impl StreamingLlamaWeights {
                 v_head_dim: self.v_head_dim,
             })
         } else {
-            let wq = QMatMul::from_qtensor(
+            let wq = self.make_linear(
                 self.content
                     .tensor(&mut cursor, &format!("{prefix}.attn_q.weight"), &self.device)?,
             )?;
-            let wk = QMatMul::from_qtensor(
+            let wk = self.make_linear(
                 self.content
                     .tensor(&mut cursor, &format!("{prefix}.attn_k.weight"), &self.device)?,
             )?;
-            let wv = QMatMul::from_qtensor(
+            let wv = self.make_linear(
                 self.content
                     .tensor(&mut cursor, &format!("{prefix}.attn_v.weight"), &self.device)?,
             )?;
@@ -815,7 +909,7 @@ impl StreamingLlamaWeights {
             QkvProj::Separate { wq, wk, wv, bq, bk, bv }
         };
 
-        let attention_wo = QMatMul::from_qtensor(
+        let attention_wo = self.make_linear(
             self.content
                 .tensor(&mut cursor, &format!("{prefix}.attn_output.weight"), &self.device)?,
         )?;
@@ -844,7 +938,7 @@ impl StreamingLlamaWeights {
             self.content
                 .tensor(&mut cursor, &format!("{prefix}.ffn_gate_inp.weight"), &self.device)
         {
-            let gate_inp = QMatMul::from_qtensor(gate_inp_qt)?;
+            let gate_inp = self.make_linear(gate_inp_qt)?;
             let gate_exps = self
                 .content
                 .tensor(&mut cursor, &format!("{prefix}.ffn_gate_exps.weight"), &self.device)?
@@ -867,9 +961,9 @@ impl StreamingLlamaWeights {
                     .tensor(&mut cursor, &format!("{prefix}.ffn_down_shexp.weight"), &self.device),
             ) {
                 Some((
-                    QMatMul::from_qtensor(sg)?,
-                    QMatMul::from_qtensor(su)?,
-                    QMatMul::from_qtensor(sd)?,
+                    self.make_linear(sg)?,
+                    self.make_linear(su)?,
+                    self.make_linear(sd)?,
                 ))
             } else {
                 None
@@ -890,25 +984,25 @@ impl StreamingLlamaWeights {
                     .tensor(&mut cursor, &format!("{prefix}.ffn_gate.weight"), &self.device)
                     .is_err())
         {
-            let up = QMatMul::from_qtensor(
+            let up = self.make_linear(
                 self.content
                     .tensor(&mut cursor, &format!("{prefix}.ffn_up.weight"), &self.device)?,
             )?;
-            let down = QMatMul::from_qtensor(
+            let down = self.make_linear(
                 self.content
                     .tensor(&mut cursor, &format!("{prefix}.ffn_down.weight"), &self.device)?,
             )?;
             FfnProj::FusedGateUp { up, down }
         } else {
-            let w1 = QMatMul::from_qtensor(
+            let w1 = self.make_linear(
                 self.content
                     .tensor(&mut cursor, &format!("{prefix}.ffn_gate.weight"), &self.device)?,
             )?;
-            let w2 = QMatMul::from_qtensor(
+            let w2 = self.make_linear(
                 self.content
                     .tensor(&mut cursor, &format!("{prefix}.ffn_down.weight"), &self.device)?,
             )?;
-            let w3 = QMatMul::from_qtensor(
+            let w3 = self.make_linear(
                 self.content
                     .tensor(&mut cursor, &format!("{prefix}.ffn_up.weight"), &self.device)?,
             )?;
@@ -1091,22 +1185,21 @@ mod tests {
         let norm_w = Tensor::ones((kv_lora_rank,), DType::F32, &dev)?;
 
         let mla = MlaProj {
-            q_proj: MlaQueryProj::Direct(QMatMul::from_qtensor(QTensor::quantize(
-                &q_w,
-                candle_core::quantized::GgmlDType::F32,
-            )?)?),
-            kv_a_proj: QMatMul::from_qtensor(QTensor::quantize(
+            q_proj: MlaQueryProj::Direct(LinearProj::Candle(QMatMul::from_qtensor(
+                QTensor::quantize(&q_w, candle_core::quantized::GgmlDType::F32)?,
+            )?)),
+            kv_a_proj: LinearProj::Candle(QMatMul::from_qtensor(QTensor::quantize(
                 &kv_a_w,
                 candle_core::quantized::GgmlDType::F32,
-            )?)?,
+            )?)?),
             kv_a_norm: LayerNorm::ZeroCentered {
                 weight: norm_w,
                 eps: 1e-6,
             },
-            kv_b_proj: QMatMul::from_qtensor(QTensor::quantize(
+            kv_b_proj: LinearProj::Candle(QMatMul::from_qtensor(QTensor::quantize(
                 &kv_b_w,
                 candle_core::quantized::GgmlDType::F32,
-            )?)?,
+            )?)?),
             kv_lora_rank,
             qk_nope_dim,
             qk_rope_dim,
@@ -1130,10 +1223,10 @@ mod tests {
         let num_experts = 2;
 
         let router_t = Tensor::new(&[[10.0f32, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 0.0]], &dev)?;
-        let gate_inp = QMatMul::from_qtensor(QTensor::quantize(
+        let gate_inp = LinearProj::Candle(QMatMul::from_qtensor(QTensor::quantize(
             &router_t,
             candle_core::quantized::GgmlDType::F32,
-        )?)?;
+        )?)?);
 
         let gate_exps = Tensor::ones((num_experts, interm, hidden), DType::F32, &dev)?;
         let up_exps = Tensor::ones((num_experts, interm, hidden), DType::F32, &dev)?;

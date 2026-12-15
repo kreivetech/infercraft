@@ -15,6 +15,8 @@ pub mod loader;
 pub mod response_payload;
 pub mod streaming_llama;
 pub mod types;
+#[cfg(feature = "wgpu")]
+pub mod wgpu_backend;
 
 pub use chat_template::ChatTurn;
 pub use error::{InferError, UnevenError};

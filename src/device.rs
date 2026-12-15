@@ -30,7 +30,13 @@ pub fn select_device() -> Device {
 
 pub fn device_label(d: &Device) -> String {
     match d {
-        Device::Cpu => "CPU".to_string(),
+        Device::Cpu => {
+            #[cfg(feature = "wgpu")]
+            if let Some(ctx) = crate::wgpu_backend::WgpuContext::global() {
+                return format!("wgpu ({})", ctx.adapter_name());
+            }
+            "CPU".to_string()
+        }
         #[cfg(feature = "cuda")]
         Device::Cuda(_) => "CUDA:0".to_string(),
         #[cfg(feature = "metal")]
@@ -56,7 +62,11 @@ mod tests {
 
     #[test]
     fn test_device_label_cpu() {
-        assert_eq!(device_label(&Device::Cpu), "CPU");
+        let label = device_label(&Device::Cpu);
+        #[cfg(feature = "wgpu")]
+        assert!(label == "CPU" || label.starts_with("wgpu ("));
+        #[cfg(not(feature = "wgpu"))]
+        assert_eq!(label, "CPU");
     }
 
     #[test]
