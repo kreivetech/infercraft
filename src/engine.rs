@@ -25,6 +25,7 @@ fn is_stop_token(token_str: &str) -> bool {
 struct GenerationSetup {
     tokens: Vec<u32>,
     generated: Vec<u32>,
+    effective_max_tokens: usize,
     logits_processor: LogitsProcessor,
     grammar: Option<GrammarConstraint>,
 }
@@ -42,25 +43,41 @@ fn setup_generation<M: ModelBackend>(
 
     let mut tokens: Vec<u32> = encoding.get_ids().to_vec();
 
-    let max_prompt_tokens = p.max_context.saturating_sub(p.max_tokens);
-    if max_prompt_tokens == 0 {
-        tracing::error!(
-            "Inference misconfiguration: max_context={} must exceed max_tokens={}",
-            p.max_context, p.max_tokens
-        );
-        anyhow::bail!("Inference unavailable: context window is too small for the requested output length");
-    }
-    if tokens.len() > max_prompt_tokens {
-        let excess = tokens.len() - max_prompt_tokens;
-        tokens.drain(..excess);
-        tracing::warn!("Inference: prompt truncated by {} tokens", excess);
-    }
+    let model_ctx = state.model.context_length().max(2);
+    let effective_max_context = p.max_context.unwrap_or(model_ctx).min(model_ctx).max(2);
+
+    let effective_max_tokens = match p.max_tokens {
+        Some(req) => {
+            if req == 0 {
+                anyhow::bail!("Inference misconfiguration: max_tokens must be greater than 0");
+            }
+            let capped_tokens = req.min(effective_max_context.saturating_sub(1)).max(1);
+            let max_prompt_tokens = effective_max_context.saturating_sub(capped_tokens);
+            if tokens.len() > max_prompt_tokens {
+                let excess = tokens.len() - max_prompt_tokens;
+                tokens.drain(..excess);
+                tracing::warn!("Inference: prompt truncated by {} tokens", excess);
+            }
+            capped_tokens
+        }
+        None => {
+            let max_prompt_tokens = effective_max_context.saturating_sub(1);
+            if tokens.len() > max_prompt_tokens {
+                let excess = tokens.len() - max_prompt_tokens;
+                tokens.drain(..excess);
+                tracing::warn!("Inference: prompt truncated by {} tokens", excess);
+            }
+            effective_max_context.saturating_sub(tokens.len())
+        }
+    };
+
     if tokens.is_empty() {
         anyhow::bail!("Inference unavailable: prompt could not be processed");
     }
 
-    tokens.reserve(p.max_tokens);
-    let generated = Vec::with_capacity(p.max_tokens);
+    let reserve_cap = effective_max_tokens.min(4096);
+    tokens.reserve(reserve_cap);
+    let generated = Vec::with_capacity(reserve_cap);
 
     let seed = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -77,7 +94,13 @@ fn setup_generation<M: ModelBackend>(
         }
     });
 
-    Ok(GenerationSetup { tokens, generated, logits_processor, grammar })
+    Ok(GenerationSetup {
+        tokens,
+        generated,
+        effective_max_tokens,
+        logits_processor,
+        grammar,
+    })
 }
 
 fn next_token<M: ModelBackend>(
@@ -194,10 +217,15 @@ pub fn generate<M: ModelBackend>(
     p: &GenerateParams,
 ) -> anyhow::Result<(String, usize)> {
     let guard = CacheCleanupGuard { state };
-    let GenerationSetup { mut tokens, mut generated, mut logits_processor, grammar } =
-        setup_generation(guard.state, prompt, p)?;
+    let GenerationSetup {
+        mut tokens,
+        mut generated,
+        effective_max_tokens,
+        mut logits_processor,
+        grammar,
+    } = setup_generation(guard.state, prompt, p)?;
 
-    for step in 0..p.max_tokens {
+    for step in 0..effective_max_tokens {
         if INTERRUPT.load(Ordering::SeqCst) { break; }
         let next = next_token(guard.state, &tokens, &generated, &mut logits_processor, &grammar, p, step)?;
         if next == guard.state.eos_token { break; }
@@ -229,8 +257,13 @@ pub fn generate_streaming<M: ModelBackend>(
     cancelled: &std::sync::atomic::AtomicBool,
 ) -> anyhow::Result<(String, usize)> {
     let guard = CacheCleanupGuard { state };
-    let GenerationSetup { mut tokens, mut generated, mut logits_processor, grammar } =
-        setup_generation(guard.state, prompt, p)?;
+    let GenerationSetup {
+        mut tokens,
+        mut generated,
+        effective_max_tokens,
+        mut logits_processor,
+        grammar,
+    } = setup_generation(guard.state, prompt, p)?;
 
     let mut prev_text_len: usize = 0;
     let mut think_filter = if p.strip_thinking {
@@ -239,7 +272,7 @@ pub fn generate_streaming<M: ModelBackend>(
         None
     };
 
-    for step in 0..p.max_tokens {
+    for step in 0..effective_max_tokens {
         if INTERRUPT.load(Ordering::SeqCst) { break; }
         let next = next_token(guard.state, &tokens, &generated, &mut logits_processor, &grammar, p, step)?;
         if next == guard.state.eos_token { break; }
@@ -331,11 +364,11 @@ mod tests {
     fn test_setup_generation_truncation() {
         let state = create_mock_state(42);
         let params = GenerateParams {
-            max_tokens: 10,
+            max_tokens: Some(10),
             temperature: 0.0,
             top_p: None,
             repeat_penalty: 1.0,
-            max_context: 15,
+            max_context: Some(15),
             grammar: None,
             ..Default::default()
         };
@@ -349,11 +382,11 @@ mod tests {
     fn test_generate_stops_at_max_tokens() {
         let mut state = create_mock_state(42);
         let params = GenerateParams {
-            max_tokens: 3,
+            max_tokens: Some(3),
             temperature: 0.0,
             top_p: None,
             repeat_penalty: 1.0,
-            max_context: 128,
+            max_context: Some(128),
             grammar: None,
             ..Default::default()
         };
@@ -366,11 +399,11 @@ mod tests {
     fn test_generate_stops_at_eos() {
         let mut state = create_mock_state(2);
         let params = GenerateParams {
-            max_tokens: 10,
+            max_tokens: Some(10),
             temperature: 0.0,
             top_p: None,
             repeat_penalty: 1.0,
-            max_context: 128,
+            max_context: Some(128),
             grammar: None,
             ..Default::default()
         };
@@ -383,11 +416,11 @@ mod tests {
     fn test_generate_streaming_basic() {
         let mut state = create_mock_state(43);
         let params = GenerateParams {
-            max_tokens: 2,
+            max_tokens: Some(2),
             temperature: 0.0,
             top_p: None,
             repeat_penalty: 1.0,
-            max_context: 128,
+            max_context: Some(128),
             grammar: None,
             ..Default::default()
         };
@@ -409,11 +442,11 @@ mod tests {
     fn test_generate_streaming_cancellation() {
         let mut state = create_mock_state(42);
         let params = GenerateParams {
-            max_tokens: 5,
+            max_tokens: Some(5),
             temperature: 0.0,
             top_p: None,
             repeat_penalty: 1.0,
-            max_context: 128,
+            max_context: Some(128),
             grammar: None,
             ..Default::default()
         };
@@ -463,11 +496,11 @@ mod tests {
     fn test_max_context_sliding_window() {
         let state = create_mock_state(42);
         let params = GenerateParams {
-            max_tokens: 5,
+            max_tokens: Some(5),
             temperature: 0.0,
             top_p: None,
             repeat_penalty: 1.0,
-            max_context: 10, // Very small context
+            max_context: Some(10), // Very small context
             grammar: None,
             ..Default::default()
         };
@@ -477,5 +510,15 @@ mod tests {
         // Should truncate first 2 tokens.
         let setup = setup_generation(&state, "xxxxxxx", &params).unwrap();
         assert_eq!(setup.tokens.len(), 5);
+    }
+
+    #[test]
+    fn test_setup_generation_auto_uses_model_context_when_none() {
+        let state = create_mock_state(42);
+        let params = GenerateParams::default(); // max_tokens: None, max_context: None
+        let setup = setup_generation(&state, "xxx", &params).unwrap();
+        assert_eq!(setup.tokens.len(), 3);
+        // MockModel::context_length() defaults to 4096 -> remaining = 4096 - 3
+        assert_eq!(setup.effective_max_tokens, 4093);
     }
 }

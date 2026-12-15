@@ -28,17 +28,17 @@ Add `infercraft` to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-infercraft = "0.2.1"
+infercraft = "0.3.0"
 ```
 
 ### Hardware Acceleration (Optional Features)
 
 ```toml
 # NVIDIA CUDA acceleration
-infercraft = { version = "0.2.1", features = ["cuda"] }
+infercraft = { version = "0.3.0", features = ["cuda"] }
 
 # Apple Metal acceleration
-infercraft = { version = "0.2.1", features = ["metal"] }
+infercraft = { version = "0.3.0", features = ["metal"] }
 ```
 
 ---
@@ -57,11 +57,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Load GGUF model directly by file path
     let llm = InferCraft::load("/path/to/smollm2-135m-q4.gguf").await?;
 
-    // Explicit generation configuration
+    // Explicit generation configuration (None = use model's native GGUF max context & remaining tokens)
     let config = InferConfig {
-        max_tokens: 128,
         temperature: 0.7,
-        strip_thinking: false, // set true to hide <think>...</think> blocks
         ..Default::default()
     };
 

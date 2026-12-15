@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::io::Cursor;
 use std::sync::Arc;
 
-const MAX_SEQ_LEN: usize = 4096;
+const INITIAL_ROPE_LEN: usize = 4096;
 
 /// Supported GGUF model families for zero-copy layer-by-layer streaming.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -72,6 +72,7 @@ impl LayerNorm {
 fn precomput_freqs_cis(
     head_dim: usize,
     freq_base: f32,
+    max_seq_len: usize,
     device: &Device,
 ) -> Result<(Tensor, Tensor)> {
     let theta: Vec<_> = (0..head_dim)
@@ -79,9 +80,9 @@ fn precomput_freqs_cis(
         .map(|i| 1f32 / freq_base.powf(i as f32 / head_dim as f32))
         .collect();
     let theta = Tensor::new(theta.as_slice(), device)?;
-    let idx_theta = Tensor::arange(0, MAX_SEQ_LEN as u32, device)?
+    let idx_theta = Tensor::arange(0, max_seq_len as u32, device)?
         .to_dtype(DType::F32)?
-        .reshape((MAX_SEQ_LEN, 1))?
+        .reshape((max_seq_len, 1))?
         .matmul(&theta.reshape((1, theta.elem_count()))?)?;
     let cos = idx_theta.cos()?;
     let sin = idx_theta.sin()?;
@@ -484,9 +485,13 @@ pub struct StreamingLlamaWeights {
     norm: LayerNorm,
     output: QMatMul,
     block_count: usize,
+    context_length: usize,
     head_dim: usize,
     head_count: usize,
     head_count_kv: usize,
+    rope_dim: usize,
+    rope_freq_base: f32,
+    rope_freq_base_local: Option<f32>,
     attn_scale: f64,
     attn_logit_softcapping: Option<f64>,
     final_logit_softcapping: Option<f64>,
@@ -542,6 +547,11 @@ impl StreamingLlamaWeights {
         let head_count = md_get("attention.head_count")?.to_u32()? as usize;
         let head_count_kv = md_get("attention.head_count_kv")?.to_u32()? as usize;
         let block_count = md_get("block_count")?.to_u32()? as usize;
+        let context_length = md_get("context_length")
+            .and_then(|v| v.to_u32())
+            .map(|v| v as usize)
+            .unwrap_or(INITIAL_ROPE_LEN)
+            .max(1);
         let embedding_length = md_get("embedding_length")?.to_u32()? as usize;
         let head_dim = md_get("attention.key_length")
             .and_then(|v| v.to_u32())
@@ -592,12 +602,19 @@ impl StreamingLlamaWeights {
             .and_then(|v| v.to_u32())
             .map(|v| v as usize)
             .unwrap_or(head_dim);
-        let (cos_local, sin_local) = if sliding_window_pattern.is_some() {
-            let local_base = md_get("rope.local_freq_base")
-                .or_else(|_| md_get("rope.freq_base_local"))
-                .and_then(|v| v.to_f32())
-                .unwrap_or(10000f32);
-            let (cl, sl) = precomput_freqs_cis(rope_dim, local_base, device)?;
+        let initial_rope_len = context_length.clamp(1, INITIAL_ROPE_LEN);
+        let rope_freq_base_local = if sliding_window_pattern.is_some() {
+            Some(
+                md_get("rope.local_freq_base")
+                    .or_else(|_| md_get("rope.freq_base_local"))
+                    .and_then(|v| v.to_f32())
+                    .unwrap_or(10000f32),
+            )
+        } else {
+            None
+        };
+        let (cos_local, sin_local) = if let Some(local_base) = rope_freq_base_local {
+            let (cl, sl) = precomput_freqs_cis(rope_dim, local_base, initial_rope_len, device)?;
             (Some(cl), Some(sl))
         } else {
             (None, None)
@@ -611,7 +628,7 @@ impl StreamingLlamaWeights {
                 | StreamingArch::Gemma
         );
 
-        let (cos, sin) = precomput_freqs_cis(rope_dim, rope_freq_base, device)?;
+        let (cos, sin) = precomput_freqs_cis(rope_dim, rope_freq_base, initial_rope_len, device)?;
         let neg_inf = Tensor::new(f32::NEG_INFINITY, device)?;
 
         let mut cursor = Cursor::new(&mmap[..]);
@@ -649,9 +666,13 @@ impl StreamingLlamaWeights {
             norm,
             output,
             block_count,
+            context_length,
             head_dim,
             head_count,
             head_count_kv,
+            rope_dim,
+            rope_freq_base,
+            rope_freq_base_local,
             attn_scale,
             attn_logit_softcapping,
             final_logit_softcapping,
@@ -944,9 +965,37 @@ impl StreamingLlamaWeights {
         self.masks.clear();
     }
 
+    /// Returns the native context window length reported by the GGUF metadata.
+    pub fn context_length(&self) -> usize {
+        self.context_length
+    }
+
+    fn ensure_rope_capacity(&mut self, required_len: usize) -> Result<()> {
+        let current_len = self.cos.dim(0)?;
+        if required_len <= current_len {
+            return Ok(());
+        }
+        let target_len = required_len
+            .next_power_of_two()
+            .min(self.context_length)
+            .max(required_len);
+        let (cos, sin) =
+            precomput_freqs_cis(self.rope_dim, self.rope_freq_base, target_len, &self.device)?;
+        self.cos = cos;
+        self.sin = sin;
+        if let Some(local_base) = self.rope_freq_base_local {
+            let (cl, sl) =
+                precomput_freqs_cis(self.rope_dim, local_base, target_len, &self.device)?;
+            self.cos_local = Some(cl);
+            self.sin_local = Some(sl);
+        }
+        Ok(())
+    }
+
     /// Runs a full forward pass, streaming each transformer block one at a time.
     pub fn forward(&mut self, x: &Tensor, index_pos: usize) -> Result<Tensor> {
         let (_b_sz, seq_len) = x.dims2()?;
+        self.ensure_rope_capacity(index_pos + seq_len)?;
         let mask = if seq_len == 1 {
             None
         } else {
@@ -1064,7 +1113,7 @@ mod tests {
             v_head_dim,
         };
 
-        let (cos, sin) = precomput_freqs_cis(qk_rope_dim, 10000.0, &dev)?;
+        let (cos, sin) = precomput_freqs_cis(qk_rope_dim, 10000.0, 64, &dev)?;
         let x = Tensor::ones((1, 2, hidden), DType::F32, &dev)?;
         let (q, k, v) = mla.project(&x, heads, 0, false, &cos, &sin)?;
         assert_eq!(q.dims4()?, (1, heads, 2, qk_nope_dim + qk_rope_dim));

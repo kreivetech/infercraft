@@ -11,6 +11,11 @@ pub trait ModelBackend: Send {
 
     /// Clears any cached KV states and attention masks held by the backend.
     fn clear_cache(&mut self) {}
+
+    /// Returns the native context window length supported by this model.
+    fn context_length(&self) -> usize {
+        4096
+    }
 }
 
 /// Supported quantized GGUF model backends.
@@ -29,6 +34,12 @@ impl ModelBackend for AnyModel {
     fn clear_cache(&mut self) {
         match self {
             Self::StreamingLlama(m) => m.clear_cache(),
+        }
+    }
+
+    fn context_length(&self) -> usize {
+        match self {
+            Self::StreamingLlama(m) => m.context_length(),
         }
     }
 }

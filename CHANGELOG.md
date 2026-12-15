@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-15
+
+### Changed
+
+- `InferConfig::max_tokens` and `InferConfig::max_context` are now `Option<usize>` (both `None` by default): when `None`, `infercraft` automatically uses the loaded GGUF model's native `context_length` and allows generation up to the full remaining context window.
+- Replaced the hardcoded `4096` RoPE sequence cap in `streaming_llama` with dynamic on-demand RoPE table expansion up to each model's GGUF `context_length`.
+
+### Added
+
+- `InferCraft::context_length(&self)` and `ModelBackend::context_length(&self)` to inspect the active model's native context window.
+
 ## [0.2.1] - 2026-12-15
 
 ### Fixed

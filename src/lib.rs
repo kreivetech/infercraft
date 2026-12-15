@@ -24,7 +24,7 @@ pub use types::{GenerateParams, InferConfig};
 
 use once_cell::sync::{Lazy, OnceCell};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 use tokio::sync::RwLock;
 use tokio::time::sleep;
@@ -140,6 +140,8 @@ pub static INTERRUPT: Lazy<AtomicBool> = Lazy::new(|| AtomicBool::new(false));
 
 pub static MODEL_LOADED: Lazy<AtomicBool> = Lazy::new(|| AtomicBool::new(false));
 
+static LOADED_CONTEXT_LENGTH: Lazy<AtomicUsize> = Lazy::new(|| AtomicUsize::new(0));
+
 /// Loads a GGUF model by name into memory using the best available compute device.
 ///
 /// Automatically detects and caches the model's [`chat_template::ChatTemplate`]
@@ -170,12 +172,14 @@ pub async fn load_model(model_name: &str, threads: u32) -> Result<(), InferError
     .map_err(|e| InferError::LlmError(format!("Failed to load model: {e}")))?;
 
     let device_name = state.device_name.clone();
+    let ctx_len = state.model.context_length();
     *guard = Some(state);
     drop(guard);
 
     let mut current = LOADED_MODEL.write().await;
     *current = Some(model_name.to_string());
     *LOADED_TEMPLATE.write().await = Some(detected_template);
+    LOADED_CONTEXT_LENGTH.store(ctx_len, Ordering::Release);
     MODEL_LOADED.store(true, Ordering::Release);
     tracing::info!("Inference: model '{model_name}' ready on {device_name}");
 
@@ -319,6 +323,11 @@ impl InferCraft {
         &self.model_name
     }
 
+    /// Returns the native context window length (in tokens) reported by the loaded GGUF model.
+    pub fn context_length(&self) -> usize {
+        LOADED_CONTEXT_LENGTH.load(Ordering::Acquire)
+    }
+
     /// Generates a complete response for `prompt`, optional `system_prompt`,
     /// and optional conversation `history` using the provided [`InferConfig`].
     pub async fn generate(
@@ -448,6 +457,7 @@ pub async fn unload_model() {
     let mut current = LOADED_MODEL.write().await;
     *current = None;
     *LOADED_TEMPLATE.write().await = None;
+    LOADED_CONTEXT_LENGTH.store(0, Ordering::Release);
     MODEL_LOADED.store(false, Ordering::Release);
 }
 
@@ -580,11 +590,12 @@ mod tests {
     #[test]
     fn test_infer_config_defaults() {
         let cfg = InferConfig::default();
-        assert_eq!(cfg.max_tokens, 512);
+        assert!(cfg.max_tokens.is_none());
         assert!((cfg.temperature - 0.7).abs() < f64::EPSILON);
-        assert_eq!(cfg.max_context, 2048);
+        assert!(cfg.max_context.is_none());
         assert!(cfg.top_p.is_none());
         assert!(cfg.grammar.is_none());
+        assert!(!cfg.strip_thinking);
     }
 
     #[tokio::test]
