@@ -145,15 +145,18 @@ impl LinearProj {
         if let Some(ctx) = wgpu_ctx
             && qt.rank() == 2
         {
-            let w = qt.dequantize(&Device::Cpu)?.to_dtype(DType::F32)?;
-            let (out_dim, in_dim) = w.dims2()?;
-            let weight_f32 = w.flatten_all()?.to_vec1::<f32>()?;
-            return Ok(Self::Wgpu {
-                ctx: Arc::clone(ctx),
-                weight_f32,
-                out_dim,
-                in_dim,
-            });
+            let byte_len = qt.shape().elem_count().saturating_mul(std::mem::size_of::<f32>());
+            if byte_len <= ctx.max_storage_buffer_bytes() {
+                let w = qt.dequantize(&Device::Cpu)?.to_dtype(DType::F32)?;
+                let (out_dim, in_dim) = w.dims2()?;
+                let weight_f32 = w.flatten_all()?.to_vec1::<f32>()?;
+                return Ok(Self::Wgpu {
+                    ctx: Arc::clone(ctx),
+                    weight_f32,
+                    out_dim,
+                    in_dim,
+                });
+            }
         }
         Ok(Self::Candle(QMatMul::from_qtensor(qt)?))
     }

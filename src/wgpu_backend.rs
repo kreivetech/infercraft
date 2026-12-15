@@ -52,6 +52,7 @@ pub struct WgpuContext {
     pipeline: wgpu::ComputePipeline,
     bind_group_layout: wgpu::BindGroupLayout,
     adapter_name: String,
+    max_storage_bytes: usize,
 }
 
 static GLOBAL_WGPU: OnceCell<Option<Arc<WgpuContext>>> = OnceCell::new();
@@ -92,12 +93,15 @@ impl WgpuContext {
             &wgpu::DeviceDescriptor {
                 label: Some("infercraft-wgpu"),
                 required_features: wgpu::Features::empty(),
-                required_limits: wgpu::Limits::downlevel_defaults(),
+                required_limits: adapter.limits(),
                 memory_hints: wgpu::MemoryHints::Performance,
             },
             None,
         ))
         .map_err(|e| anyhow::anyhow!("Failed to open wgpu device: {e}"))?;
+        let limits = device.limits();
+        let max_storage_bytes = (limits.max_storage_buffer_binding_size as u64)
+            .min(limits.max_buffer_size) as usize;
 
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("matmul_nt_shader"),
@@ -171,12 +175,18 @@ impl WgpuContext {
             pipeline,
             bind_group_layout,
             adapter_name: info.name,
+            max_storage_bytes,
         })
     }
 
     /// Returns the human-readable name of the active GPU/iGPU adapter.
     pub fn adapter_name(&self) -> &str {
         &self.adapter_name
+    }
+
+    /// Returns the maximum single storage buffer size (in bytes) supported by the adapter.
+    pub fn max_storage_buffer_bytes(&self) -> usize {
+        self.max_storage_bytes
     }
 
     /// Computes `C[m, n] = A[m, k] * B[n, k]^T` on the GPU/iGPU.
