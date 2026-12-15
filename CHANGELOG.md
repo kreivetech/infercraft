@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-15
+
+### Fixed
+
+- Fixed Gemma / Gemma 2 / Gemma 3 corrupted output in `StreamingLlamaWeights` by disabling the duplicate `+1.0` offset on GGUF `RmsNorm` weights (GGUF converters already bake `+1.0` into Gemma norm tensors).
+- Updated Gemma 3 local RoPE frequency metadata lookup to check `rope.local_freq_base` before falling back to `rope.freq_base_local`.
+
 ## [0.2.0] - 2026-12-14
 
 ### Added

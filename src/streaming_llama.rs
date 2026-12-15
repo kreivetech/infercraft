@@ -19,7 +19,7 @@ pub enum StreamingArch {
     Qwen3,
     /// Microsoft Phi-3 / Phi-4 with fused QKV and gate+up projections.
     Phi3,
-    /// Google Gemma / Gemma 2 / Gemma 3 with zero-centered RMSNorm and GeGLU.
+    /// Google Gemma / Gemma 2 / Gemma 3 with RMSNorm and GeGLU.
     Gemma,
     /// Zhipu AI / Z.ai GLM-4 and GLM-Z1 (with optional post-norms and fused MLP).
     Glm4,
@@ -523,7 +523,9 @@ impl StreamingLlamaWeights {
             .cloned()
             .unwrap_or_else(|| "llama".to_string());
         let arch = StreamingArch::from_gguf_arch(&raw_arch);
-        let zero_centered_norm = arch == StreamingArch::Gemma;
+        // GGUF converters (llama.cpp) already add +1.0 to Gemma/Gemma2/Gemma3 norm weights.
+        // Adding +1.0 again at runtime corrupts activations and causes gibberish output.
+        let zero_centered_norm = false;
 
         let md_get = |suffix: &str| -> Result<&gguf_file::Value> {
             let primary = format!("{raw_arch}.{suffix}");
@@ -591,7 +593,8 @@ impl StreamingLlamaWeights {
             .map(|v| v as usize)
             .unwrap_or(head_dim);
         let (cos_local, sin_local) = if sliding_window_pattern.is_some() {
-            let local_base = md_get("rope.freq_base_local")
+            let local_base = md_get("rope.local_freq_base")
+                .or_else(|_| md_get("rope.freq_base_local"))
                 .and_then(|v| v.to_f32())
                 .unwrap_or(10000f32);
             let (cl, sl) = precomput_freqs_cis(rope_dim, local_base, device)?;

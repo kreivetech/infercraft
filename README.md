@@ -28,17 +28,17 @@ Add `infercraft` to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-infercraft = "0.2.0"
+infercraft = "0.2.1"
 ```
 
 ### Hardware Acceleration (Optional Features)
 
 ```toml
 # NVIDIA CUDA acceleration
-infercraft = { version = "0.2.0", features = ["cuda"] }
+infercraft = { version = "0.2.1", features = ["cuda"] }
 
 # Apple Metal acceleration
-infercraft = { version = "0.2.0", features = ["metal"] }
+infercraft = { version = "0.2.1", features = ["metal"] }
 ```
 
 ---
