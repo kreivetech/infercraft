@@ -47,8 +47,12 @@ pub struct LlamaState<M: ModelBackend = AnyModel> {
     pub eos_token: u32,
 }
 
-/// Loads a GGUF model and its tokenizer onto a specific compute `device`.
-pub fn try_load_on_device(model_name: &str, device: Device) -> anyhow::Result<LlamaState<AnyModel>> {
+/// Loads a GGUF model and its tokenizer onto a specific compute `device`,
+/// returning both the model state and the GGUF-detected chat template.
+fn try_load_on_device_with_template(
+    model_name: &str,
+    device: Device,
+) -> anyhow::Result<(LlamaState<AnyModel>, crate::chat_template::ChatTemplate)> {
     let device_name = device_label(&device);
     let models_dir = crate::get_models_dir();
     let model_path = models_dir.join(format!("{model_name}.gguf"));
@@ -73,6 +77,17 @@ pub fn try_load_on_device(model_name: &str, device: Device) -> anyhow::Result<Ll
             _ => None,
         })
         .unwrap_or_else(|| "llama".to_string());
+
+    let gguf_chat_template = content.metadata.get("tokenizer.chat_template")
+        .and_then(|v| match v {
+            gguf_file::Value::String(s) => Some(s.clone()),
+            _ => None,
+        });
+    let detected_template = crate::chat_template::detect_template_from_gguf(
+        model_name,
+        &arch,
+        gguf_chat_template.as_deref(),
+    );
 
     tracing::info!("Inference: GGUF architecture = '{arch}', loading with zero-copy mmap layer streaming");
     let mmap = unsafe { memmap2::MmapOptions::new().map(&file) }
@@ -103,26 +118,41 @@ pub fn try_load_on_device(model_name: &str, device: Device) -> anyhow::Result<Ll
         .or_else(|| tokenizer.token_to_id("<|eot_id|>"))
         .or_else(|| tokenizer.token_to_id("<|im_end|>"))
         .or_else(|| tokenizer.token_to_id("<|end|>"))
+        .or_else(|| tokenizer.token_to_id("<end_of_turn>"))
+        .or_else(|| tokenizer.token_to_id("<｜end▁of▁sentence｜>"))
         .or_else(|| tokenizer.token_to_id("<eos>"))
         .or_else(|| tokenizer.token_to_id("</s>"))
         .unwrap_or(128009);
 
-    Ok(LlamaState { model, tokenizer, device, device_name, eos_token })
+    Ok((LlamaState { model, tokenizer, device, device_name, eos_token }, detected_template))
+}
+
+/// Loads a GGUF model and its tokenizer onto a specific compute `device`.
+pub fn try_load_on_device(model_name: &str, device: Device) -> anyhow::Result<LlamaState<AnyModel>> {
+    try_load_on_device_with_template(model_name, device).map(|(state, _)| state)
+}
+
+/// Loads a GGUF model onto the best available device, returning both the model
+/// state and the GGUF-detected [`crate::chat_template::ChatTemplate`].
+pub(crate) fn try_load_with_template(
+    model_name: &str,
+) -> anyhow::Result<(LlamaState<AnyModel>, crate::chat_template::ChatTemplate)> {
+    let device = select_device();
+    let is_cpu = matches!(device, Device::Cpu);
+
+    match try_load_on_device_with_template(model_name, device) {
+        Ok(res) => Ok(res),
+        Err(e) if !is_cpu => {
+            tracing::warn!("Inference: failed to load on GPU ({e}), falling back to CPU");
+            try_load_on_device_with_template(model_name, Device::Cpu)
+        }
+        Err(e) => Err(e),
+    }
 }
 
 /// Loads a GGUF model onto the best available device, falling back to CPU on GPU failure.
 pub fn try_load(model_name: &str) -> anyhow::Result<LlamaState<AnyModel>> {
-    let device = select_device();
-    let is_cpu = matches!(device, Device::Cpu);
-
-    match try_load_on_device(model_name, device) {
-        Ok(state) => Ok(state),
-        Err(e) if !is_cpu => {
-            tracing::warn!("Inference: failed to load on GPU ({e}), falling back to CPU");
-            try_load_on_device(model_name, Device::Cpu)
-        }
-        Err(e) => Err(e),
-    }
+    try_load_with_template(model_name).map(|(state, _)| state)
 }
 
 #[cfg(test)]

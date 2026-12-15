@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.3] - 2026-12-14
+
+### Added
+
+- `strip_thinking: bool` option in `InferConfig` (defaults to `false`) backed by `chat_template::ThinkFilter` for real-time `<think>...</think>` suppression during streaming and final output cleanup.
+- `StreamingArch::Qwen3` support with NeoX RoPE and per-head `attn_q_norm` / `attn_k_norm`.
+- `chat_template::detect_template_from_gguf` using GGUF `tokenizer.chat_template` and `general.architecture` metadata before filename prefix fallback.
+- Partial rotary embedding support (`rope_dim < head_dim`) in `streaming_llama`.
+- DeepSeek R1 `<｜end▁of▁sentence｜>` and Gemma `<end_of_turn>` stop/EOS token handling in `engine` and `loader`.
+
+### Fixed
+
+- Fixed Gemma 1/2/3 inference hallucinations by implementing zero-centered `(1.0 + weight)` RMSNorm, `attn_q_norm` / `attn_k_norm`, `query_pre_attn_scalar`, `attn_logit_softcapping` / `final_logit_softcapping`, Gemma 3 local/global RoPE frequency switching, and `<bos>` prefixing in `ChatTemplate::Gemma3`.
+
 ## [0.1.2] - 2026-12-14
 
 ### Added

@@ -2,10 +2,18 @@ use candle_core::Tensor;
 use candle_transformers::generation::LogitsProcessor;
 use candle_transformers::utils::apply_repeat_penalty;
 use std::sync::atomic::Ordering;
+use super::chat_template::{ThinkFilter, strip_thinking_tokens};
 use super::loader::{LlamaState, ModelBackend};
 use super::types::GenerateParams;
 use super::grammar::GrammarConstraint;
 use super::INTERRUPT;
+
+fn is_stop_token(token_str: &str) -> bool {
+    matches!(
+        token_str,
+        "<|im_end|>" | "<|eot_id|>" | "<|end|>" | "<end_of_turn>" | "<｜end▁of▁sentence｜>" | "</s>"
+    )
+}
 
 struct GenerationSetup {
     tokens: Vec<u32>,
@@ -187,7 +195,7 @@ pub fn generate<M: ModelBackend>(
         let next = next_token(guard.state, &tokens, &generated, &mut logits_processor, &grammar, p, step)?;
         if next == guard.state.eos_token { break; }
         if let Some(token_str) = guard.state.tokenizer.id_to_token(next)
-            && (token_str == "<|im_end|>" || token_str == "<|eot_id|>" || token_str == "<|end|>" || token_str == "<end_of_turn>" || token_str == "</s>") {
+            && is_stop_token(&token_str) {
                 break;
             }
         tokens.push(next);
@@ -197,6 +205,11 @@ pub fn generate<M: ModelBackend>(
     let text = guard.state.tokenizer
         .decode(&generated, true)
         .map_err(|e| anyhow::anyhow!("Decode: {e}"))?;
+    let text = if p.strip_thinking {
+        strip_thinking_tokens(&text)
+    } else {
+        text
+    };
 
     Ok((text, generated.len()))
 }
@@ -213,13 +226,18 @@ pub fn generate_streaming<M: ModelBackend>(
         setup_generation(guard.state, prompt, p)?;
 
     let mut prev_text_len: usize = 0;
+    let mut think_filter = if p.strip_thinking {
+        Some(ThinkFilter::new())
+    } else {
+        None
+    };
 
     for step in 0..p.max_tokens {
         if INTERRUPT.load(Ordering::SeqCst) { break; }
         let next = next_token(guard.state, &tokens, &generated, &mut logits_processor, &grammar, p, step)?;
         if next == guard.state.eos_token { break; }
         if let Some(token_str) = guard.state.tokenizer.id_to_token(next)
-            && (token_str == "<|im_end|>" || token_str == "<|eot_id|>" || token_str == "<|end|>" || token_str == "<end_of_turn>" || token_str == "</s>") {
+            && is_stop_token(&token_str) {
                 break;
             }
         tokens.push(next);
@@ -229,15 +247,31 @@ pub fn generate_streaming<M: ModelBackend>(
             && full.len() > prev_text_len && full.is_char_boundary(prev_text_len) {
                 let piece = full[prev_text_len..].to_string();
                 prev_text_len = full.len();
-                if !piece.is_empty() && !cancelled.load(Ordering::Acquire) {
-                    on_token(piece);
+                let out_piece = match think_filter.as_mut() {
+                    Some(f) => f.push(&piece),
+                    None => piece,
+                };
+                if !out_piece.is_empty() && !cancelled.load(Ordering::Acquire) {
+                    on_token(out_piece);
                 }
             }
+    }
+
+    if let Some(ref mut f) = think_filter {
+        let tail = f.finish();
+        if !tail.is_empty() && !cancelled.load(Ordering::Acquire) {
+            on_token(tail);
+        }
     }
 
     let full_text = guard.state.tokenizer
         .decode(&generated, true)
         .map_err(|e| anyhow::anyhow!("Decode: {e}"))?;
+    let full_text = if p.strip_thinking {
+        strip_thinking_tokens(&full_text)
+    } else {
+        full_text
+    };
 
     Ok((full_text, generated.len()))
 }
@@ -296,6 +330,7 @@ mod tests {
             repeat_penalty: 1.0,
             max_context: 15,
             grammar: None,
+            ..Default::default()
         };
 
         let setup = setup_generation(&state, "xxxxxxx", &params).unwrap();
@@ -313,6 +348,7 @@ mod tests {
             repeat_penalty: 1.0,
             max_context: 128,
             grammar: None,
+            ..Default::default()
         };
         let (text, len) = generate(&mut state, "x", &params).unwrap();
         assert_eq!(len, 3);
@@ -329,6 +365,7 @@ mod tests {
             repeat_penalty: 1.0,
             max_context: 128,
             grammar: None,
+            ..Default::default()
         };
         let (text, len) = generate(&mut state, "x", &params).unwrap();
         assert_eq!(len, 0);
@@ -345,6 +382,7 @@ mod tests {
             repeat_penalty: 1.0,
             max_context: 128,
             grammar: None,
+            ..Default::default()
         };
         let collected = Mutex::new(Vec::new());
         let on_token = |t: String| collected.lock().unwrap().push(t);
@@ -370,6 +408,7 @@ mod tests {
             repeat_penalty: 1.0,
             max_context: 128,
             grammar: None,
+            ..Default::default()
         };
         let count = AtomicUsize::new(0);
         let cancelled = AtomicBool::new(false);
@@ -423,6 +462,7 @@ mod tests {
             repeat_penalty: 1.0,
             max_context: 10, // Very small context
             grammar: None,
+            ..Default::default()
         };
 
         // Prompt has 7 tokens (encoding "xxxxxxx")

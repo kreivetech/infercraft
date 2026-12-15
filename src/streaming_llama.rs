@@ -1,5 +1,5 @@
-use candle_core::quantized::{gguf_file, QMatMul};
-use candle_core::{Device, IndexOp, Module, Result, Tensor};
+use candle_core::quantized::{gguf_file, QMatMul, QTensor};
+use candle_core::{DType, Device, IndexOp, Module, Result, Tensor};
 use candle_transformers::quantized_nn::RmsNorm;
 use candle_transformers::utils::{build_causal_mask, repeat_kv};
 use std::collections::HashMap;
@@ -15,9 +15,11 @@ pub enum StreamingArch {
     Llama,
     /// Alibaba Qwen 2 / 2.5 and Qwen-based DeepSeek distillations.
     Qwen2,
+    /// Alibaba Qwen 3 with QK-Norm and NeoX RoPE.
+    Qwen3,
     /// Microsoft Phi-3 / Phi-4 with fused QKV and gate+up projections.
     Phi3,
-    /// Google Gemma / Gemma 2 / Gemma 3 with GeGLU and optional post-norms.
+    /// Google Gemma / Gemma 2 / Gemma 3 with zero-centered RMSNorm and GeGLU.
     Gemma,
 }
 
@@ -26,9 +28,37 @@ impl StreamingArch {
     pub fn from_gguf_arch(arch: &str) -> Self {
         match arch {
             "qwen2" | "qwen" => Self::Qwen2,
+            "qwen3" => Self::Qwen3,
             "phi3" | "phi4" => Self::Phi3,
             "gemma" | "gemma2" | "gemma3" => Self::Gemma,
             _ => Self::Llama,
+        }
+    }
+}
+
+enum LayerNorm {
+    Standard(RmsNorm),
+    ZeroCentered { weight: Tensor, eps: f64 },
+}
+
+impl LayerNorm {
+    fn from_qtensor(qt: QTensor, eps: f64, device: &Device, zero_centered: bool) -> Result<Self> {
+        if zero_centered {
+            let weight = (qt.dequantize(device)?.to_dtype(DType::F32)? + 1.0)?;
+            Ok(Self::ZeroCentered { weight, eps })
+        } else {
+            Ok(Self::Standard(RmsNorm::from_qtensor(qt, eps)?))
+        }
+    }
+
+    fn forward(&self, x: &Tensor) -> Result<Tensor> {
+        match self {
+            Self::Standard(norm) => norm.forward(x),
+            Self::ZeroCentered { weight, eps } => {
+                let in_dtype = x.dtype();
+                let x_f32 = x.to_dtype(DType::F32)?;
+                candle_nn::ops::rms_norm(&x_f32, weight, *eps as f32)?.to_dtype(in_dtype)
+            }
         }
     }
 }
@@ -44,7 +74,7 @@ fn precomput_freqs_cis(
         .collect();
     let theta = Tensor::new(theta.as_slice(), device)?;
     let idx_theta = Tensor::arange(0, MAX_SEQ_LEN as u32, device)?
-        .to_dtype(candle_core::DType::F32)?
+        .to_dtype(DType::F32)?
         .reshape((MAX_SEQ_LEN, 1))?
         .matmul(&theta.reshape((1, theta.elem_count()))?)?;
     let cos = idx_theta.cos()?;
@@ -59,14 +89,26 @@ fn apply_rotary_emb(
     index_pos: usize,
     rope_is_neox: bool,
 ) -> Result<Tensor> {
-    let (_b_sz, _n_head, seq_len, _n_embd) = x.dims4()?;
+    let (_b_sz, _n_head, seq_len, head_dim) = x.dims4()?;
     let cos = cos.narrow(0, index_pos, seq_len)?;
     let sin = sin.narrow(0, index_pos, seq_len)?;
-    let x = x.contiguous()?;
-    if rope_is_neox {
-        candle_nn::rotary_emb::rope(&x, &cos, &sin)
+    let rope_dim = cos.dim(1)? * 2;
+    if rope_dim < head_dim {
+        let x_rot = x.narrow(3, 0, rope_dim)?.contiguous()?;
+        let x_pass = x.narrow(3, rope_dim, head_dim - rope_dim)?;
+        let rotated = if rope_is_neox {
+            candle_nn::rotary_emb::rope(&x_rot, &cos, &sin)?
+        } else {
+            candle_nn::rotary_emb::rope_i(&x_rot, &cos, &sin)?
+        };
+        Tensor::cat(&[&rotated, &x_pass], 3)
     } else {
-        candle_nn::rotary_emb::rope_i(&x, &cos, &sin)
+        let x = x.contiguous()?;
+        if rope_is_neox {
+            candle_nn::rotary_emb::rope(&x, &cos, &sin)
+        } else {
+            candle_nn::rotary_emb::rope_i(&x, &cos, &sin)
+        }
     }
 }
 
@@ -105,11 +147,13 @@ enum FfnProj {
 pub struct StreamingLayerWeights {
     qkv: QkvProj,
     attention_wo: QMatMul,
-    attention_norm: RmsNorm,
-    post_attention_norm: Option<RmsNorm>,
+    attention_norm: LayerNorm,
+    post_attention_norm: Option<LayerNorm>,
+    q_norm: Option<LayerNorm>,
+    k_norm: Option<LayerNorm>,
     ffn: FfnProj,
-    ffn_norm: RmsNorm,
-    post_ffn_norm: Option<RmsNorm>,
+    ffn_norm: LayerNorm,
+    post_ffn_norm: Option<LayerNorm>,
 }
 
 impl StreamingLayerWeights {
@@ -122,6 +166,8 @@ impl StreamingLayerWeights {
         head_count: usize,
         head_count_kv: usize,
         head_dim: usize,
+        attn_scale: f64,
+        attn_logit_softcapping: Option<f64>,
         rope_is_neox: bool,
         cos: &Tensor,
         sin: &Tensor,
@@ -159,16 +205,25 @@ impl StreamingLayerWeights {
             }
         };
 
-        let q = q
+        let mut q = q
             .reshape((b_sz, seq_len, head_count, head_dim))?
-            .transpose(1, 2)?;
-        let k = k
+            .transpose(1, 2)?
+            .contiguous()?;
+        let mut k = k
             .reshape((b_sz, seq_len, head_count_kv, head_dim))?
-            .transpose(1, 2)?;
+            .transpose(1, 2)?
+            .contiguous()?;
         let v = v
             .reshape((b_sz, seq_len, head_count_kv, head_dim))?
             .transpose(1, 2)?
             .contiguous()?;
+
+        if let Some(q_norm) = &self.q_norm {
+            q = q_norm.forward(&q)?;
+        }
+        if let Some(k_norm) = &self.k_norm {
+            k = k_norm.forward(&k)?;
+        }
 
         let q = apply_rotary_emb(&q, cos, sin, index_pos, rope_is_neox)?;
         let k = apply_rotary_emb(&k, cos, sin, index_pos, rope_is_neox)?;
@@ -190,7 +245,10 @@ impl StreamingLayerWeights {
         let k = repeat_kv(k, head_count / head_count_kv)?;
         let v = repeat_kv(v, head_count / head_count_kv)?;
 
-        let att = (q.matmul(&k.t()?)? / (head_dim as f64).sqrt())?;
+        let mut att = (q.matmul(&k.t()?)? / attn_scale)?;
+        if let Some(cap) = attn_logit_softcapping {
+            att = ((att / cap)?.tanh()? * cap)?;
+        }
         let att = match mask {
             None => att,
             Some(mask) => {
@@ -240,7 +298,7 @@ impl StreamingLayerWeights {
 }
 
 /// Zero-copy, layer-by-layer streaming model for all supported GGUF architectures
-/// (Llama, Qwen2, DeepSeek distillations, Phi-3/4, and Gemma 2/3).
+/// (Llama, Qwen2, Qwen3, DeepSeek distillations, Phi-3/4, and Gemma 1/2/3).
 ///
 /// Only keeps base embeddings, output norm, output head, and a single active
 /// transformer block in memory during forward passes.
@@ -248,18 +306,25 @@ pub struct StreamingLlamaWeights {
     mmap: Arc<memmap2::Mmap>,
     content: Arc<gguf_file::Content>,
     arch: StreamingArch,
+    zero_centered_norm: bool,
     tok_embeddings: candle_nn::Embedding,
     embedding_scale: Option<f64>,
-    norm: RmsNorm,
+    norm: LayerNorm,
     output: QMatMul,
     block_count: usize,
     head_dim: usize,
     head_count: usize,
     head_count_kv: usize,
+    attn_scale: f64,
+    attn_logit_softcapping: Option<f64>,
+    final_logit_softcapping: Option<f64>,
+    sliding_window_pattern: Option<usize>,
     rope_is_neox: bool,
     rms_norm_eps: f64,
     cos: Tensor,
     sin: Tensor,
+    cos_local: Option<Tensor>,
+    sin_local: Option<Tensor>,
     neg_inf: Tensor,
     device: Device,
     kv_caches: Vec<Option<(Tensor, Tensor)>>,
@@ -281,6 +346,7 @@ impl StreamingLlamaWeights {
             .cloned()
             .unwrap_or_else(|| "llama".to_string());
         let arch = StreamingArch::from_gguf_arch(&raw_arch);
+        let zero_centered_norm = arch == StreamingArch::Gemma;
 
         let md_get = |suffix: &str| -> Result<&gguf_file::Value> {
             let primary = format!("{raw_arch}.{suffix}");
@@ -311,9 +377,41 @@ impl StreamingLlamaWeights {
             .and_then(|m| m.to_f32())
             .unwrap_or(10000f32);
 
+        let attn_scale = md_get("attention.query_pre_attn_scalar")
+            .and_then(|v| v.to_f32())
+            .map(|v| (v as f64).sqrt())
+            .unwrap_or_else(|_| (head_dim as f64).sqrt());
+        let attn_logit_softcapping = md_get("attn_logit_softcapping")
+            .and_then(|v| v.to_f32())
+            .ok()
+            .map(|v| v as f64);
+        let final_logit_softcapping = md_get("final_logit_softcapping")
+            .and_then(|v| v.to_f32())
+            .ok()
+            .map(|v| v as f64);
+
+        let has_sliding_window = md_get("attention.sliding_window").is_ok();
+        let sliding_window_pattern = if raw_arch == "gemma3" && has_sliding_window {
+            Some(6)
+        } else {
+            None
+        };
+        let (cos_local, sin_local) = if sliding_window_pattern.is_some() {
+            let local_base = md_get("rope.freq_base_local")
+                .and_then(|v| v.to_f32())
+                .unwrap_or(10000f32);
+            let (cl, sl) = precomput_freqs_cis(rope_dim, local_base, device)?;
+            (Some(cl), Some(sl))
+        } else {
+            (None, None)
+        };
+
         let rope_is_neox = matches!(
             arch,
-            StreamingArch::Qwen2 | StreamingArch::Phi3 | StreamingArch::Gemma
+            StreamingArch::Qwen2
+                | StreamingArch::Qwen3
+                | StreamingArch::Phi3
+                | StreamingArch::Gemma
         );
 
         let (cos, sin) = precomput_freqs_cis(rope_dim, rope_freq_base, device)?;
@@ -330,9 +428,11 @@ impl StreamingLlamaWeights {
             None
         };
 
-        let norm = RmsNorm::from_qtensor(
+        let norm = LayerNorm::from_qtensor(
             content.tensor(&mut cursor, "output_norm.weight", device)?,
             rms_norm_eps,
+            device,
+            zero_centered_norm,
         )?;
 
         let output = match content.tensor(&mut cursor, "output.weight", device) {
@@ -346,6 +446,7 @@ impl StreamingLlamaWeights {
             mmap,
             content: Arc::new(content),
             arch,
+            zero_centered_norm,
             tok_embeddings,
             embedding_scale,
             norm,
@@ -354,10 +455,16 @@ impl StreamingLlamaWeights {
             head_dim,
             head_count,
             head_count_kv,
+            attn_scale,
+            attn_logit_softcapping,
+            final_logit_softcapping,
+            sliding_window_pattern,
             rope_is_neox,
             rms_norm_eps,
             cos,
             sin,
+            cos_local,
+            sin_local,
             neg_inf,
             device: device.clone(),
             kv_caches,
@@ -372,11 +479,14 @@ impl StreamingLlamaWeights {
             .and_then(|qt| qt.dequantize(&self.device).ok())
     }
 
-    fn load_optional_norm(&self, cursor: &mut Cursor<&[u8]>, name: &str) -> Option<RmsNorm> {
+    fn load_optional_norm(&self, cursor: &mut Cursor<&[u8]>, name: &str) -> Option<LayerNorm> {
         self.content
             .tensor(cursor, name, &self.device)
             .ok()
-            .and_then(|qt| RmsNorm::from_qtensor(qt, self.rms_norm_eps).ok())
+            .and_then(|qt| {
+                LayerNorm::from_qtensor(qt, self.rms_norm_eps, &self.device, self.zero_centered_norm)
+                    .ok()
+            })
     }
 
     /// Loads the weights for a single transformer block `layer_idx` from the mmap.
@@ -419,15 +529,25 @@ impl StreamingLlamaWeights {
             self.content
                 .tensor(&mut cursor, &format!("{prefix}.attn_output.weight"), &self.device)?,
         )?;
-        let attention_norm = RmsNorm::from_qtensor(
+        let attention_norm = LayerNorm::from_qtensor(
             self.content
                 .tensor(&mut cursor, &format!("{prefix}.attn_norm.weight"), &self.device)?,
             self.rms_norm_eps,
+            &self.device,
+            self.zero_centered_norm,
         )?;
         let post_attention_norm = if self.arch == StreamingArch::Gemma {
             self.load_optional_norm(&mut cursor, &format!("{prefix}.post_attention_norm.weight"))
         } else {
             None
+        };
+        let (q_norm, k_norm) = if matches!(self.arch, StreamingArch::Gemma | StreamingArch::Qwen3) {
+            (
+                self.load_optional_norm(&mut cursor, &format!("{prefix}.attn_q_norm.weight")),
+                self.load_optional_norm(&mut cursor, &format!("{prefix}.attn_k_norm.weight")),
+            )
+        } else {
+            (None, None)
         };
 
         let ffn = if self.arch == StreamingArch::Phi3 {
@@ -461,10 +581,12 @@ impl StreamingLlamaWeights {
             }
         };
 
-        let ffn_norm = RmsNorm::from_qtensor(
+        let ffn_norm = LayerNorm::from_qtensor(
             self.content
                 .tensor(&mut cursor, &format!("{prefix}.ffn_norm.weight"), &self.device)?,
             self.rms_norm_eps,
+            &self.device,
+            self.zero_centered_norm,
         )?;
         let post_ffn_norm = if self.arch == StreamingArch::Gemma {
             self.load_optional_norm(&mut cursor, &format!("{prefix}.post_ffw_norm.weight"))
@@ -477,6 +599,8 @@ impl StreamingLlamaWeights {
             attention_wo,
             attention_norm,
             post_attention_norm,
+            q_norm,
+            k_norm,
             ffn,
             ffn_norm,
             post_ffn_norm,
@@ -521,6 +645,14 @@ impl StreamingLlamaWeights {
             let layer = self.load_layer(layer_idx)?;
             let mut kv = self.kv_caches[layer_idx].take();
 
+            let is_global = self
+                .sliding_window_pattern
+                .is_none_or(|p| (layer_idx + 1) % p == 0);
+            let (cos, sin) = match (&self.cos_local, &self.sin_local) {
+                (Some(cl), Some(sl)) if !is_global => (cl, sl),
+                _ => (&self.cos, &self.sin),
+            };
+
             let out = layer.forward(
                 &layer_in,
                 mask.as_ref(),
@@ -528,9 +660,11 @@ impl StreamingLlamaWeights {
                 self.head_count,
                 self.head_count_kv,
                 self.head_dim,
+                self.attn_scale,
+                self.attn_logit_softcapping,
                 self.rope_is_neox,
-                &self.cos,
-                &self.sin,
+                cos,
+                sin,
                 &self.neg_inf,
                 &mut kv,
             )?;
@@ -545,23 +679,46 @@ impl StreamingLlamaWeights {
 
         let x = self.norm.forward(&layer_in)?;
         let x = x.i((.., seq_len - 1, ..))?;
-        self.output.forward(&x)
+        let mut logits = self.output.forward(&x)?;
+        if let Some(cap) = self.final_logit_softcapping {
+            logits = ((logits / cap)?.tanh()? * cap)?;
+        }
+        Ok(logits)
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::StreamingArch;
+    use super::*;
 
     #[test]
     fn test_streaming_arch_mapping() {
         assert_eq!(StreamingArch::from_gguf_arch("llama"), StreamingArch::Llama);
         assert_eq!(StreamingArch::from_gguf_arch("qwen2"), StreamingArch::Qwen2);
+        assert_eq!(StreamingArch::from_gguf_arch("qwen3"), StreamingArch::Qwen3);
         assert_eq!(StreamingArch::from_gguf_arch("phi3"), StreamingArch::Phi3);
         assert_eq!(StreamingArch::from_gguf_arch("phi4"), StreamingArch::Phi3);
         assert_eq!(StreamingArch::from_gguf_arch("gemma"), StreamingArch::Gemma);
         assert_eq!(StreamingArch::from_gguf_arch("gemma2"), StreamingArch::Gemma);
         assert_eq!(StreamingArch::from_gguf_arch("gemma3"), StreamingArch::Gemma);
         assert_eq!(StreamingArch::from_gguf_arch("deepseek"), StreamingArch::Llama);
+    }
+
+    #[test]
+    fn test_zero_centered_rmsnorm_adds_one() -> Result<()> {
+        let dev = Device::Cpu;
+        // Weight = 0.0 -> zero-centered scale should be 1.0 + 0.0 = 1.0 (identity)
+        let weight = Tensor::zeros((4,), DType::F32, &dev)?;
+        let norm = LayerNorm::ZeroCentered {
+            weight: (weight + 1.0)?,
+            eps: 1e-6,
+        };
+        let x = Tensor::new(&[[[1.0f32, 1.0, 1.0, 1.0]]], &dev)?;
+        let out = norm.forward(&x)?;
+        let vals = out.flatten_all()?.to_vec1::<f32>()?;
+        for v in vals {
+            assert!((v - 1.0).abs() < 1e-5);
+        }
+        Ok(())
     }
 }

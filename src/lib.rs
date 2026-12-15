@@ -163,8 +163,8 @@ pub async fn load_model(model_name: &str, threads: u32) -> Result<(), InferError
     }
 
     let model_name_owned = model_name.to_string();
-    let state = tokio::task::block_in_place(|| {
-        run_in_pool(|| loader::try_load(&model_name_owned))
+    let (state, detected_template) = tokio::task::block_in_place(|| {
+        run_in_pool(|| loader::try_load_with_template(&model_name_owned))
     })
     .map_err(|e| InferError::LlmError(format!("Failed to load model: {e}")))?;
 
@@ -174,7 +174,7 @@ pub async fn load_model(model_name: &str, threads: u32) -> Result<(), InferError
 
     let mut current = LOADED_MODEL.write().await;
     *current = Some(model_name.to_string());
-    *LOADED_TEMPLATE.write().await = Some(chat_template::detect_template(model_name));
+    *LOADED_TEMPLATE.write().await = Some(detected_template);
     MODEL_LOADED.store(true, Ordering::Release);
     tracing::info!("Inference: model '{model_name}' ready on {device_name}");
 
@@ -440,6 +440,7 @@ pub async fn run_inference(
         repeat_penalty,
         max_context,
         grammar,
+        ..Default::default()
     };
     run_inference_with_config(prompt, None, &config).await
 }
@@ -469,6 +470,7 @@ pub async fn run_inference_streaming(
         repeat_penalty,
         max_context,
         grammar,
+        ..Default::default()
     };
     run_inference_streaming_with_config(prompt, None, &config, on_token).await
 }

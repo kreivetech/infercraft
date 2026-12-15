@@ -13,6 +13,9 @@ pub struct InferConfig {
     pub max_context: usize,
     /// Optional built-in grammar constraint identifier.
     pub grammar: Option<String>,
+    /// When `true`, suppresses `<think>...</think>` reasoning blocks from output
+    /// (both streaming callbacks and final returned text). Defaults to `false`.
+    pub strip_thinking: bool,
 }
 
 impl Default for InferConfig {
@@ -24,6 +27,7 @@ impl Default for InferConfig {
             repeat_penalty: 1.1,
             max_context: 2048,
             grammar: None,
+            strip_thinking: false,
         }
     }
 }
