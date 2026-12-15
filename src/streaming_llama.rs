@@ -161,7 +161,6 @@ impl LinearProj {
         Ok(Self::Candle(QMatMul::from_qtensor(qt)?))
     }
 
-    #[cfg(not(feature = "wgpu"))]
     fn from_qtensor(qt: QTensor) -> Result<Self> {
         Ok(Self::Candle(QMatMul::from_qtensor(qt)?))
     }
@@ -733,9 +732,6 @@ impl StreamingLlamaWeights {
             Ok(tensor) => tensor,
             Err(_) => tok_embeddings_q,
         };
-        #[cfg(feature = "wgpu")]
-        let output = LinearProj::from_qtensor_with_wgpu(output_qt, wgpu_ctx.as_ref())?;
-        #[cfg(not(feature = "wgpu"))]
         let output = LinearProj::from_qtensor(output_qt)?;
 
         let kv_caches = vec![None; block_count];
@@ -798,24 +794,31 @@ impl StreamingLlamaWeights {
             })
     }
 
-    fn make_linear(&self, qt: QTensor) -> Result<LinearProj> {
+    fn make_linear_for_step(&self, qt: QTensor, use_wgpu: bool) -> Result<LinearProj> {
         #[cfg(feature = "wgpu")]
-        {
-            LinearProj::from_qtensor_with_wgpu(qt, self.wgpu_ctx.as_ref())
+        if use_wgpu {
+            return LinearProj::from_qtensor_with_wgpu(qt, self.wgpu_ctx.as_ref());
         }
-        #[cfg(not(feature = "wgpu"))]
-        {
-            LinearProj::from_qtensor(qt)
-        }
+        let _ = use_wgpu;
+        LinearProj::from_qtensor(qt)
     }
 
     /// Loads the weights for a single transformer block `layer_idx` from the mmap.
     pub fn load_layer(&self, layer_idx: usize) -> Result<StreamingLayerWeights> {
+        self.load_layer_for_step(layer_idx, true)
+    }
+
+    fn load_layer_for_step(
+        &self,
+        layer_idx: usize,
+        use_wgpu: bool,
+    ) -> Result<StreamingLayerWeights> {
+        let make_linear = |qt: QTensor| self.make_linear_for_step(qt, use_wgpu);
         let prefix = format!("blk.{layer_idx}");
         let mut cursor = Cursor::new(&self.mmap[..]);
 
         let qkv = if self.arch == StreamingArch::Phi3 {
-            let qkv_w = self.make_linear(
+            let qkv_w = make_linear(
                 self.content
                     .tensor(&mut cursor, &format!("{prefix}.attn_qkv.weight"), &self.device)?,
             )?;
@@ -826,7 +829,7 @@ impl StreamingLlamaWeights {
                 &format!("{prefix}.attn_q_a.weight"),
                 &self.device,
             ) {
-                let q_a_proj = self.make_linear(q_a_qt)?;
+                let q_a_proj = make_linear(q_a_qt)?;
                 let q_a_norm = LayerNorm::from_qtensor(
                     self.content.tensor(
                         &mut cursor,
@@ -837,7 +840,7 @@ impl StreamingLlamaWeights {
                     &self.device,
                     false,
                 )?;
-                let q_b_proj = self.make_linear(self.content.tensor(
+                let q_b_proj = make_linear(self.content.tensor(
                     &mut cursor,
                     &format!("{prefix}.attn_q_b.weight"),
                     &self.device,
@@ -848,7 +851,7 @@ impl StreamingLlamaWeights {
                     q_b_proj,
                 }
             } else {
-                let q_w = self.make_linear(self.content.tensor(
+                let q_w = make_linear(self.content.tensor(
                     &mut cursor,
                     &format!("{prefix}.attn_q.weight"),
                     &self.device,
@@ -856,7 +859,7 @@ impl StreamingLlamaWeights {
                 MlaQueryProj::Direct(q_w)
             };
 
-            let kv_a_proj = self.make_linear(self.content.tensor(
+            let kv_a_proj = make_linear(self.content.tensor(
                 &mut cursor,
                 &format!("{prefix}.attn_kv_a_mqa.weight"),
                 &self.device,
@@ -871,7 +874,7 @@ impl StreamingLlamaWeights {
                 &self.device,
                 false,
             )?;
-            let kv_b_proj = self.make_linear(self.content.tensor(
+            let kv_b_proj = make_linear(self.content.tensor(
                 &mut cursor,
                 &format!("{prefix}.attn_kv_b.weight"),
                 &self.device,
@@ -888,15 +891,15 @@ impl StreamingLlamaWeights {
                 v_head_dim: self.v_head_dim,
             })
         } else {
-            let wq = self.make_linear(
+            let wq = make_linear(
                 self.content
                     .tensor(&mut cursor, &format!("{prefix}.attn_q.weight"), &self.device)?,
             )?;
-            let wk = self.make_linear(
+            let wk = make_linear(
                 self.content
                     .tensor(&mut cursor, &format!("{prefix}.attn_k.weight"), &self.device)?,
             )?;
-            let wv = self.make_linear(
+            let wv = make_linear(
                 self.content
                     .tensor(&mut cursor, &format!("{prefix}.attn_v.weight"), &self.device)?,
             )?;
@@ -912,7 +915,7 @@ impl StreamingLlamaWeights {
             QkvProj::Separate { wq, wk, wv, bq, bk, bv }
         };
 
-        let attention_wo = self.make_linear(
+        let attention_wo = make_linear(
             self.content
                 .tensor(&mut cursor, &format!("{prefix}.attn_output.weight"), &self.device)?,
         )?;
@@ -941,7 +944,7 @@ impl StreamingLlamaWeights {
             self.content
                 .tensor(&mut cursor, &format!("{prefix}.ffn_gate_inp.weight"), &self.device)
         {
-            let gate_inp = self.make_linear(gate_inp_qt)?;
+            let gate_inp = make_linear(gate_inp_qt)?;
             let gate_exps = self
                 .content
                 .tensor(&mut cursor, &format!("{prefix}.ffn_gate_exps.weight"), &self.device)?
@@ -964,9 +967,9 @@ impl StreamingLlamaWeights {
                     .tensor(&mut cursor, &format!("{prefix}.ffn_down_shexp.weight"), &self.device),
             ) {
                 Some((
-                    self.make_linear(sg)?,
-                    self.make_linear(su)?,
-                    self.make_linear(sd)?,
+                    make_linear(sg)?,
+                    make_linear(su)?,
+                    make_linear(sd)?,
                 ))
             } else {
                 None
@@ -987,25 +990,25 @@ impl StreamingLlamaWeights {
                     .tensor(&mut cursor, &format!("{prefix}.ffn_gate.weight"), &self.device)
                     .is_err())
         {
-            let up = self.make_linear(
+            let up = make_linear(
                 self.content
                     .tensor(&mut cursor, &format!("{prefix}.ffn_up.weight"), &self.device)?,
             )?;
-            let down = self.make_linear(
+            let down = make_linear(
                 self.content
                     .tensor(&mut cursor, &format!("{prefix}.ffn_down.weight"), &self.device)?,
             )?;
             FfnProj::FusedGateUp { up, down }
         } else {
-            let w1 = self.make_linear(
+            let w1 = make_linear(
                 self.content
                     .tensor(&mut cursor, &format!("{prefix}.ffn_gate.weight"), &self.device)?,
             )?;
-            let w2 = self.make_linear(
+            let w2 = make_linear(
                 self.content
                     .tensor(&mut cursor, &format!("{prefix}.ffn_down.weight"), &self.device)?,
             )?;
-            let w3 = self.make_linear(
+            let w3 = make_linear(
                 self.content
                     .tensor(&mut cursor, &format!("{prefix}.ffn_up.weight"), &self.device)?,
             )?;
@@ -1104,9 +1107,10 @@ impl StreamingLlamaWeights {
             layer_in = (layer_in * scale)?;
         }
 
+        let use_wgpu = seq_len > 1;
         for layer_idx in 0..self.block_count {
-            // Load ONLY the weights of the current layer from mmap
-            let layer = self.load_layer(layer_idx)?;
+            // Load ONLY the weights of the current layer from mmap (wgpu for prefill, CPU QMatMul for decode)
+            let layer = self.load_layer_for_step(layer_idx, use_wgpu)?;
             let mut kv = self.kv_caches[layer_idx].take();
 
             let is_global = self
