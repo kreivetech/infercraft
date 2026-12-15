@@ -23,6 +23,8 @@ pub enum StreamingArch {
     Gemma,
     /// Zhipu AI / Z.ai GLM-4 and GLM-Z1 (with optional post-norms and fused MLP).
     Glm4,
+    /// Native DeepSeek-V2 / V3 / R1 with Multi-head Latent Attention (MLA) and MoE.
+    Deepseek2,
 }
 
 impl StreamingArch {
@@ -34,6 +36,7 @@ impl StreamingArch {
             "phi3" | "phi4" => Self::Phi3,
             "gemma" | "gemma2" | "gemma3" => Self::Gemma,
             "glm4" | "glm4moe" | "chatglm" => Self::Glm4,
+            "deepseek2" => Self::Deepseek2,
             _ => Self::Llama,
         }
     }
@@ -131,6 +134,83 @@ enum QkvProj {
         bv: Option<Tensor>,
     },
     Fused(QMatMul),
+    Mla(MlaProj),
+}
+
+enum MlaQueryProj {
+    Direct(QMatMul),
+    Lora {
+        q_a_proj: QMatMul,
+        q_a_norm: LayerNorm,
+        q_b_proj: QMatMul,
+    },
+}
+
+struct MlaProj {
+    q_proj: MlaQueryProj,
+    kv_a_proj: QMatMul,
+    kv_a_norm: LayerNorm,
+    kv_b_proj: QMatMul,
+    kv_lora_rank: usize,
+    qk_nope_dim: usize,
+    qk_rope_dim: usize,
+    v_head_dim: usize,
+}
+
+impl MlaProj {
+    fn project(
+        &self,
+        norm_x: &Tensor,
+        head_count: usize,
+        index_pos: usize,
+        rope_is_neox: bool,
+        cos: &Tensor,
+        sin: &Tensor,
+    ) -> Result<(Tensor, Tensor, Tensor)> {
+        let (b_sz, seq_len, _) = norm_x.dims3()?;
+        let q = match &self.q_proj {
+            MlaQueryProj::Direct(proj) => proj.forward(norm_x)?,
+            MlaQueryProj::Lora { q_a_proj, q_a_norm, q_b_proj } => {
+                let q_a = q_a_proj.forward(norm_x)?;
+                let q_a = q_a_norm.forward(&q_a)?;
+                q_b_proj.forward(&q_a)?
+            }
+        };
+        let q_head_dim = self.qk_nope_dim + self.qk_rope_dim;
+        let q = q
+            .reshape((b_sz, seq_len, head_count, q_head_dim))?
+            .transpose(1, 2)?
+            .contiguous()?;
+        let q_nope = q.narrow(3, 0, self.qk_nope_dim)?;
+        let q_pe = q.narrow(3, self.qk_nope_dim, self.qk_rope_dim)?;
+        let q_pe = apply_rotary_emb(&q_pe, cos, sin, index_pos, rope_is_neox)?;
+        let q = Tensor::cat(&[&q_nope, &q_pe], 3)?;
+
+        let kv_a = self.kv_a_proj.forward(norm_x)?;
+        let compressed_kv = kv_a.narrow(2, 0, self.kv_lora_rank)?.contiguous()?;
+        let k_pe = kv_a
+            .narrow(2, self.kv_lora_rank, self.qk_rope_dim)?
+            .reshape((b_sz, seq_len, 1, self.qk_rope_dim))?
+            .transpose(1, 2)?
+            .contiguous()?;
+        let k_pe = apply_rotary_emb(&k_pe, cos, sin, index_pos, rope_is_neox)?;
+        let k_pe = k_pe
+            .broadcast_as((b_sz, head_count, seq_len, self.qk_rope_dim))?
+            .contiguous()?;
+
+        let compressed_kv = self.kv_a_norm.forward(&compressed_kv)?;
+        let kv = self
+            .kv_b_proj
+            .forward(&compressed_kv)?
+            .reshape((b_sz, seq_len, head_count, self.qk_nope_dim + self.v_head_dim))?
+            .transpose(1, 2)?
+            .contiguous()?;
+        let k_nope = kv.narrow(3, 0, self.qk_nope_dim)?;
+        let v = kv.narrow(3, self.qk_nope_dim, self.v_head_dim)?.contiguous()?;
+        let k = Tensor::cat(&[&k_nope, &k_pe], 3)?;
+
+        Ok((q, k, v))
+    }
 }
 
 enum FfnProj {
@@ -253,6 +333,28 @@ impl StreamingLayerWeights {
                 if let Some(bias) = bv {
                     v = v.broadcast_add(bias)?;
                 }
+                let mut q = q
+                    .reshape((b_sz, seq_len, head_count, head_dim))?
+                    .transpose(1, 2)?
+                    .contiguous()?;
+                let mut k = k
+                    .reshape((b_sz, seq_len, head_count_kv, head_dim))?
+                    .transpose(1, 2)?
+                    .contiguous()?;
+                let v = v
+                    .reshape((b_sz, seq_len, head_count_kv, head_dim))?
+                    .transpose(1, 2)?
+                    .contiguous()?;
+
+                if let Some(q_norm) = &self.q_norm {
+                    q = q_norm.forward(&q)?;
+                }
+                if let Some(k_norm) = &self.k_norm {
+                    k = k_norm.forward(&k)?;
+                }
+
+                let q = apply_rotary_emb(&q, cos, sin, index_pos, rope_is_neox)?;
+                let k = apply_rotary_emb(&k, cos, sin, index_pos, rope_is_neox)?;
                 (q, k, v)
             }
             QkvProj::Fused(qkv_proj) => {
@@ -262,32 +364,31 @@ impl StreamingLayerWeights {
                 let q = qkv.narrow(2, 0, q_dim)?;
                 let k = qkv.narrow(2, q_dim, kv_dim)?;
                 let v = qkv.narrow(2, q_dim + kv_dim, kv_dim)?;
+                let q = q
+                    .reshape((b_sz, seq_len, head_count, head_dim))?
+                    .transpose(1, 2)?
+                    .contiguous()?;
+                let k = k
+                    .reshape((b_sz, seq_len, head_count_kv, head_dim))?
+                    .transpose(1, 2)?
+                    .contiguous()?;
+                let v = v
+                    .reshape((b_sz, seq_len, head_count_kv, head_dim))?
+                    .transpose(1, 2)?
+                    .contiguous()?;
+                let q = apply_rotary_emb(&q, cos, sin, index_pos, rope_is_neox)?;
+                let k = apply_rotary_emb(&k, cos, sin, index_pos, rope_is_neox)?;
                 (q, k, v)
             }
+            QkvProj::Mla(mla) => mla.project(
+                &norm_x,
+                head_count,
+                index_pos,
+                rope_is_neox,
+                cos,
+                sin,
+            )?,
         };
-
-        let mut q = q
-            .reshape((b_sz, seq_len, head_count, head_dim))?
-            .transpose(1, 2)?
-            .contiguous()?;
-        let mut k = k
-            .reshape((b_sz, seq_len, head_count_kv, head_dim))?
-            .transpose(1, 2)?
-            .contiguous()?;
-        let v = v
-            .reshape((b_sz, seq_len, head_count_kv, head_dim))?
-            .transpose(1, 2)?
-            .contiguous()?;
-
-        if let Some(q_norm) = &self.q_norm {
-            q = q_norm.forward(&q)?;
-        }
-        if let Some(k_norm) = &self.k_norm {
-            k = k_norm.forward(&k)?;
-        }
-
-        let q = apply_rotary_emb(&q, cos, sin, index_pos, rope_is_neox)?;
-        let k = apply_rotary_emb(&k, cos, sin, index_pos, rope_is_neox)?;
 
         let (k, v) = match kv_cache.as_ref() {
             None => (k, v),
@@ -303,8 +404,16 @@ impl StreamingLayerWeights {
         };
         *kv_cache = Some((k.clone(), v.clone()));
 
-        let k = repeat_kv(k, head_count / head_count_kv)?;
-        let v = repeat_kv(v, head_count / head_count_kv)?;
+        let k = if k.dim(1)? == head_count {
+            k
+        } else {
+            repeat_kv(k, head_count / head_count_kv)?
+        };
+        let v = if v.dim(1)? == head_count {
+            v
+        } else {
+            repeat_kv(v, head_count / head_count_kv)?
+        };
 
         let mut att = (q.matmul(&k.t()?)? / attn_scale)?;
         if let Some(cap) = attn_logit_softcapping {
@@ -319,9 +428,10 @@ impl StreamingLayerWeights {
         };
         let att = candle_nn::ops::softmax_last_dim(&att)?;
         let y = att.matmul(&v.contiguous()?)?;
+        let v_dim = y.dim(3)?;
         let y = y
             .transpose(1, 2)?
-            .reshape((b_sz, seq_len, head_count * head_dim))?;
+            .reshape((b_sz, seq_len, head_count * v_dim))?;
         let mut y = self.attention_wo.forward(&y)?;
         if let Some(post_norm) = &self.post_attention_norm {
             y = post_norm.forward(&y)?;
@@ -382,6 +492,10 @@ pub struct StreamingLlamaWeights {
     final_logit_softcapping: Option<f64>,
     sliding_window_pattern: Option<usize>,
     expert_used_count: usize,
+    kv_lora_rank: usize,
+    qk_nope_dim: usize,
+    qk_rope_dim: usize,
+    v_head_dim: usize,
     rope_is_neox: bool,
     rms_norm_eps: f64,
     cos: Tensor,
@@ -463,6 +577,19 @@ impl StreamingLlamaWeights {
             .and_then(|v| v.to_u32())
             .map(|v| v as usize)
             .unwrap_or(2);
+        let kv_lora_rank = md_get("attention.kv_lora_rank")
+            .and_then(|v| v.to_u32())
+            .map(|v| v as usize)
+            .unwrap_or(512);
+        let qk_rope_dim = rope_dim;
+        let qk_nope_dim = md_get("attention.key_length_nope")
+            .and_then(|v| v.to_u32())
+            .map(|v| v as usize)
+            .unwrap_or_else(|_| head_dim.saturating_sub(qk_rope_dim));
+        let v_head_dim = md_get("attention.value_length")
+            .and_then(|v| v.to_u32())
+            .map(|v| v as usize)
+            .unwrap_or(head_dim);
         let (cos_local, sin_local) = if sliding_window_pattern.is_some() {
             let local_base = md_get("rope.freq_base_local")
                 .and_then(|v| v.to_f32())
@@ -527,6 +654,10 @@ impl StreamingLlamaWeights {
             final_logit_softcapping,
             sliding_window_pattern,
             expert_used_count,
+            kv_lora_rank,
+            qk_nope_dim,
+            qk_rope_dim,
+            v_head_dim,
             rope_is_neox,
             rms_norm_eps,
             cos,
@@ -568,6 +699,73 @@ impl StreamingLlamaWeights {
                     .tensor(&mut cursor, &format!("{prefix}.attn_qkv.weight"), &self.device)?,
             )?;
             QkvProj::Fused(qkv_w)
+        } else if self.arch == StreamingArch::Deepseek2 {
+            let q_proj = if let Ok(q_a_qt) = self.content.tensor(
+                &mut cursor,
+                &format!("{prefix}.attn_q_a.weight"),
+                &self.device,
+            ) {
+                let q_a_proj = QMatMul::from_qtensor(q_a_qt)?;
+                let q_a_norm = LayerNorm::from_qtensor(
+                    self.content.tensor(
+                        &mut cursor,
+                        &format!("{prefix}.attn_q_a_norm.weight"),
+                        &self.device,
+                    )?,
+                    self.rms_norm_eps,
+                    &self.device,
+                    false,
+                )?;
+                let q_b_proj = QMatMul::from_qtensor(self.content.tensor(
+                    &mut cursor,
+                    &format!("{prefix}.attn_q_b.weight"),
+                    &self.device,
+                )?)?;
+                MlaQueryProj::Lora {
+                    q_a_proj,
+                    q_a_norm,
+                    q_b_proj,
+                }
+            } else {
+                let q_w = QMatMul::from_qtensor(self.content.tensor(
+                    &mut cursor,
+                    &format!("{prefix}.attn_q.weight"),
+                    &self.device,
+                )?)?;
+                MlaQueryProj::Direct(q_w)
+            };
+
+            let kv_a_proj = QMatMul::from_qtensor(self.content.tensor(
+                &mut cursor,
+                &format!("{prefix}.attn_kv_a_mqa.weight"),
+                &self.device,
+            )?)?;
+            let kv_a_norm = LayerNorm::from_qtensor(
+                self.content.tensor(
+                    &mut cursor,
+                    &format!("{prefix}.attn_kv_a_norm.weight"),
+                    &self.device,
+                )?,
+                self.rms_norm_eps,
+                &self.device,
+                false,
+            )?;
+            let kv_b_proj = QMatMul::from_qtensor(self.content.tensor(
+                &mut cursor,
+                &format!("{prefix}.attn_kv_b.weight"),
+                &self.device,
+            )?)?;
+
+            QkvProj::Mla(MlaProj {
+                q_proj,
+                kv_a_proj,
+                kv_a_norm,
+                kv_b_proj,
+                kv_lora_rank: self.kv_lora_rank,
+                qk_nope_dim: self.qk_nope_dim,
+                qk_rope_dim: self.qk_rope_dim,
+                v_head_dim: self.v_head_dim,
+            })
         } else {
             let wq = QMatMul::from_qtensor(
                 self.content
@@ -821,7 +1019,55 @@ mod tests {
         assert_eq!(StreamingArch::from_gguf_arch("glm4"), StreamingArch::Glm4);
         assert_eq!(StreamingArch::from_gguf_arch("glm4moe"), StreamingArch::Glm4);
         assert_eq!(StreamingArch::from_gguf_arch("qwen3moe"), StreamingArch::Qwen3);
+        assert_eq!(StreamingArch::from_gguf_arch("deepseek2"), StreamingArch::Deepseek2);
         assert_eq!(StreamingArch::from_gguf_arch("deepseek"), StreamingArch::Llama);
+    }
+
+    #[test]
+    fn test_mla_projection_shapes() -> Result<()> {
+        let dev = Device::Cpu;
+        let hidden = 8;
+        let heads = 2;
+        let kv_lora_rank = 4;
+        let qk_nope_dim = 2;
+        let qk_rope_dim = 2;
+        let v_head_dim = 3;
+
+        let q_w = Tensor::ones((heads * (qk_nope_dim + qk_rope_dim), hidden), DType::F32, &dev)?;
+        let kv_a_w = Tensor::ones((kv_lora_rank + qk_rope_dim, hidden), DType::F32, &dev)?;
+        let kv_b_w = Tensor::ones((heads * (qk_nope_dim + v_head_dim), kv_lora_rank), DType::F32, &dev)?;
+        let norm_w = Tensor::ones((kv_lora_rank,), DType::F32, &dev)?;
+
+        let mla = MlaProj {
+            q_proj: MlaQueryProj::Direct(QMatMul::from_qtensor(QTensor::quantize(
+                &q_w,
+                candle_core::quantized::GgmlDType::F32,
+            )?)?),
+            kv_a_proj: QMatMul::from_qtensor(QTensor::quantize(
+                &kv_a_w,
+                candle_core::quantized::GgmlDType::F32,
+            )?)?,
+            kv_a_norm: LayerNorm::ZeroCentered {
+                weight: norm_w,
+                eps: 1e-6,
+            },
+            kv_b_proj: QMatMul::from_qtensor(QTensor::quantize(
+                &kv_b_w,
+                candle_core::quantized::GgmlDType::F32,
+            )?)?,
+            kv_lora_rank,
+            qk_nope_dim,
+            qk_rope_dim,
+            v_head_dim,
+        };
+
+        let (cos, sin) = precomput_freqs_cis(qk_rope_dim, 10000.0, &dev)?;
+        let x = Tensor::ones((1, 2, hidden), DType::F32, &dev)?;
+        let (q, k, v) = mla.project(&x, heads, 0, false, &cos, &sin)?;
+        assert_eq!(q.dims4()?, (1, heads, 2, qk_nope_dim + qk_rope_dim));
+        assert_eq!(k.dims4()?, (1, heads, 2, qk_nope_dim + qk_rope_dim));
+        assert_eq!(v.dims4()?, (1, heads, 2, v_head_dim));
+        Ok(())
     }
 
     #[test]

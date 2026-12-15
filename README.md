@@ -12,12 +12,12 @@ Built and maintained by **[Kreive Tech](https://kreive.com.br)**.
 
 ## Features
 
-- **Layer-by-Layer Weight Streaming**: Default across all supported GGUF architectures (Llama, Qwen2, DeepSeek distillations, Gemma 2/3, Phi 3/4) — keeps only base embeddings, norm, output head, and a single active transformer block in memory via zero-copy `mmap`, with automatic KV/mask cache cleanup after every inference.
+- **Layer-by-Layer Weight Streaming**: Default across all supported GGUF architectures (Llama, Qwen2/3, Qwen3-MoE, DeepSeek-V2/V3/R1, GLM-4/Z1, Gemma 1/2/3, Phi 3/4) — keeps only base embeddings, norm, output head, and a single active transformer block in memory via zero-copy `mmap`, with automatic KV/mask cache cleanup after every inference.
 - **Hardware-Aware Auto-Calibration**: Introspects dedicated GPUs (NVIDIA VRAM) and integrated GPUs with unified shared memory (Intel Iris, AMD Radeon, Apple Silicon UMA) to calculate optimal GPU offload layers (`gpu_layers`).
-- **Multi-Architecture Support**: Native layer-by-layer streaming for quantized GGUF models across Llama (3/3.1/3.2), Qwen (2/2.5/3), DeepSeek R1 distillations, Gemma (1/2/3), and Phi (3/4).
+- **Multi-Architecture Support**: Native layer-by-layer streaming for dense and MoE GGUF models, including Multi-head Latent Attention (MLA) for native `deepseek2` checkpoints, `GLM-4`/`GLM-Z1`, and `Qwen3-MoE`.
 - **Reasoning / Thinking Filter**: Optional `strip_thinking` flag in `InferConfig` (disabled by default) to suppress `<think>...</think>` blocks in both streaming and non-streaming responses.
 - **Token Streaming & Interruption**: Non-blocking streaming generation with atomic cancellation tokens and sliding context windows.
-- **Automatic Chat Template Injection**: Automatically detects and applies model-specific prompt tags (Llama 3, ChatML, DeepSeek R1, Gemma 2/3, Phi 3/4) for raw prompts while preserving pre-formatted prompts.
+- **Automatic Chat Template Injection**: Automatically detects and applies model-specific prompt tags (Llama 3, ChatML, DeepSeek R1, GLM-4, Gemma 2/3, Phi 3/4) for raw prompts while preserving pre-formatted prompts.
 - **Resource Lifecycle Watchdog**: Automatic model memory unloading based on configurable idle timeouts to return 100% of RAM/VRAM to the operating system.
 
 ---
@@ -28,17 +28,17 @@ Add `infercraft` to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-infercraft = "0.1.3"
+infercraft = "0.2.0"
 ```
 
 ### Hardware Acceleration (Optional Features)
 
 ```toml
 # NVIDIA CUDA acceleration
-infercraft = { version = "0.1.3", features = ["cuda"] }
+infercraft = { version = "0.2.0", features = ["cuda"] }
 
 # Apple Metal acceleration
-infercraft = { version = "0.1.3", features = ["metal"] }
+infercraft = { version = "0.2.0", features = ["metal"] }
 ```
 
 ---

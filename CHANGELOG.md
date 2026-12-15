@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-14
+
+### Added
+
+- `ChatTemplate::Glm4` (`[gMASK]<sop>`) and `StreamingArch::Glm4` supporting Z.ai / Zhipu AI `GLM-4` and `GLM-Z1` models, with `<|observation|>` and `<|endoftext|>` stop token handling.
+- Mixture-of-Experts (`MoE`) FFN layer streaming (`FfnProj::Moe`) supporting `ffn_gate_inp`, stacked `ffn_gate_exps`/`ffn_up_exps`/`ffn_down_exps`, and optional shared experts (`qwen2moe`, `qwen3moe`, `glm4moe`, Mixtral).
+- `StreamingArch::Deepseek2` with Multi-head Latent Attention (`QkvProj::Mla`) for native `DeepSeek-V2`, `DeepSeek-V3`, and `DeepSeek-R1` GGUF models.
+
 ## [0.1.3] - 2026-12-14
 
 ### Added

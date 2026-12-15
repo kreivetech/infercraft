@@ -88,6 +88,7 @@ pub fn detect_template_from_gguf(
         "gemma" | "gemma2" | "gemma3" => ChatTemplate::Gemma3,
         "phi3" | "phi4" => ChatTemplate::Phi3,
         "glm4" | "chatglm" => ChatTemplate::Glm4,
+        "deepseek2" => ChatTemplate::DeepseekR1,
         _ => detect_template(model_id),
     }
 }
