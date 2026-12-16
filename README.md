@@ -12,7 +12,7 @@ Built and maintained by **[Kreive Tech](https://kreive.com.br)**.
 
 ## Features
 
-- **Layer-by-Layer Weight Streaming**: Default across all supported GGUF architectures (Llama, Qwen2/3, Qwen3-MoE, DeepSeek-V2/V3/R1, GLM-4/Z1, Gemma 1/2/3, Phi 3/4) — keeps only base embeddings, norm, output head, and a single active transformer block in memory via zero-copy `mmap`, with automatic KV/mask cache cleanup after every inference.
+- **Layer-by-Layer Weight Streaming**: Default across all supported GGUF architectures (Llama, Qwen2/3, Qwen3-MoE, DeepSeek-V2/V3/R1, GLM-4/Z1, Gemma 1/2/3, Phi 3/4) — loads transformer blocks via zero-copy `mmap`, caches active layers across prefill chunks and decode steps (evicting only finished/inactive layers under low-RAM pressure), and releases all layer/KV/mask caches automatically when generation finishes. With `features = ["igpu"]` (`wgpu`), `Q4_0`, `Q8_0`, and `Q4_K` weights execute directly on the GPU without CPU `f32` dequantization.
 - **Hardware-Aware Auto-Calibration**: Introspects dedicated GPUs (NVIDIA VRAM) and integrated GPUs with unified shared memory (Intel Iris, AMD Radeon, Apple Silicon UMA) to calculate optimal GPU offload layers (`gpu_layers`).
 - **Multi-Architecture Support**: Native layer-by-layer streaming for dense and MoE GGUF models, including Multi-head Latent Attention (MLA) for native `deepseek2` checkpoints, `GLM-4`/`GLM-Z1`, and `Qwen3-MoE`.
 - **Reasoning / Thinking Filter**: Optional `strip_thinking` flag in `InferConfig` (disabled by default) to suppress `<think>...</think>` blocks in both streaming and non-streaming responses.
@@ -28,20 +28,20 @@ Add `infercraft` to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-infercraft = "0.3.1"
+infercraft = "0.3.2"
 ```
 
 ### Hardware Acceleration (Optional Features)
 
 ```toml
 # Integrated / Discrete GPU acceleration via Vulkan / DX12 / Metal (Intel, AMD, Apple, NVIDIA)
-infercraft = { version = "0.3.1", features = ["igpu"] }
+infercraft = { version = "0.3.2", features = ["igpu"] }
 
 # NVIDIA CUDA acceleration
-infercraft = { version = "0.3.1", features = ["cuda"] }
+infercraft = { version = "0.3.2", features = ["cuda"] }
 
 # Apple Metal acceleration
-infercraft = { version = "0.3.1", features = ["metal"] }
+infercraft = { version = "0.3.2", features = ["metal"] }
 ```
 
 ---

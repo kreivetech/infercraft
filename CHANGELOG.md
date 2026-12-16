@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.2] - 2026-12-16
+
+### Added
+
+- Direct quantized `wgpu` compute shader (`MATMUL_QUANT_WGSL`) supporting `Q4_0`, `Q8_0`, and `Q4_K` with persistent per-layer GPU weight buffers (`upload_quantized_weights` / `matmul_quant_cached`), eliminating CPU `f32` dequantization.
+- Shared-input batched `wgpu` execution (`matmul_quant_batch` and `LinearProj::forward_batch`) for `QkvProj::Separate` (`q`/`k`/`v`) and `FfnProj::Separate` (`gate`/`up`) in a single command submission and CPU-GPU sync.
+
+### Changed
+
+- `StreamingLlamaWeights` now persists loaded transformer blocks in `layer_cache` across prefill chunks and decode steps, evicting only finished/inactive layers when available RAM drops below 256 MB, and releasing all cached layers automatically when generation ends.
+- Adaptive token-aware prefill `chunk_size` for `wgpu` / integrated GPUs (`n <= 512` in a single pass, scaling up to `1024` for larger prompts).
+- Reusable `ScratchBuffers` in `WgpuContext` to avoid per-projection Vulkan buffer allocation and teardown overhead.
+
+### Fixed
+
+- Continuously refreshed `LAST_ACTIVITY` during active prefill chunks and decode steps so the idle auto-unload watchdog does not trigger mid-inference.
+
 ## [0.3.1] - 2026-12-15
 
 ### Added
