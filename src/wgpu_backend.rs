@@ -172,6 +172,18 @@ struct MatmulParams {
     _pad: u32,
 }
 
+pub struct QuantBatchItem<'a> {
+    pub b_buf: &'a wgpu::Buffer,
+    pub format: QuantFormat,
+    pub n: usize,
+}
+
+struct BatchSlot {
+    params_buf: wgpu::Buffer,
+    c_buf: wgpu::Buffer,
+    c_cap: u64,
+}
+
 struct ScratchBuffers {
     params_buf: wgpu::Buffer,
     a_buf: wgpu::Buffer,
@@ -179,6 +191,7 @@ struct ScratchBuffers {
     c_buf: wgpu::Buffer,
     staging_buf: wgpu::Buffer,
     out_cap: u64,
+    batch_slots: Vec<BatchSlot>,
 }
 
 /// Pure-Rust GPU compute context backed by `wgpu` (Vulkan / DX12 / Metal),
@@ -421,6 +434,7 @@ impl WgpuContext {
                 c_buf,
                 staging_buf,
                 out_cap: out_bytes,
+                batch_slots: Vec::new(),
             }
         });
 
@@ -508,6 +522,208 @@ impl WgpuContext {
         drop(data);
         scratch.staging_buf.unmap();
         Ok(result)
+    }
+
+    /// Computes multiple `C_i[m, n_i] = A[m, k] * B_i[n_i, k]^T` sharing the same `A`
+    /// in a single GPU command submission and single CPU-GPU sync.
+    pub fn matmul_quant_batch(
+        &self,
+        a: &[f32],
+        m: usize,
+        k: usize,
+        items: &[QuantBatchItem<'_>],
+    ) -> Result<Vec<Vec<f32>>> {
+        if items.is_empty() {
+            return Ok(Vec::new());
+        }
+        if items.len() == 1 {
+            let it = &items[0];
+            return Ok(vec![self.matmul_quant_cached(a, it.b_buf, it.format, m, it.n, k)?]);
+        }
+
+        let a_bytes: &[u8] = bytemuck::cast_slice(a);
+        let a_len = (a_bytes.len() as u64).max(4);
+        let item_sizes: Vec<u64> = items
+            .iter()
+            .map(|it| ((m * it.n * std::mem::size_of::<f32>()) as u64).max(4))
+            .collect();
+        let total_out_bytes: u64 = item_sizes.iter().sum();
+
+        let mut scratch_guard = self
+            .scratch
+            .lock()
+            .map_err(|_| anyhow::anyhow!("wgpu scratch lock poisoned"))?;
+        let scratch = scratch_guard.get_or_insert_with(|| {
+            let params_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("matmul_quant_params"),
+                size: std::mem::size_of::<MatmulParams>() as u64,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let a_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("matmul_quant_a"),
+                size: a_len,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let c_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("matmul_quant_c"),
+                size: total_out_bytes,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+                mapped_at_creation: false,
+            });
+            let staging_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("matmul_quant_staging"),
+                size: total_out_bytes,
+                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            ScratchBuffers {
+                params_buf,
+                a_buf,
+                a_cap: a_len,
+                c_buf,
+                staging_buf,
+                out_cap: total_out_bytes,
+                batch_slots: Vec::new(),
+            }
+        });
+
+        if a_len > scratch.a_cap {
+            scratch.a_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("matmul_quant_a"),
+                size: a_len,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            scratch.a_cap = a_len;
+        }
+        if total_out_bytes > scratch.out_cap {
+            scratch.c_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("matmul_quant_c"),
+                size: total_out_bytes,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+                mapped_at_creation: false,
+            });
+            scratch.staging_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("matmul_quant_staging"),
+                size: total_out_bytes,
+                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            scratch.out_cap = total_out_bytes;
+        }
+
+        while scratch.batch_slots.len() < items.len() {
+            let idx = scratch.batch_slots.len();
+            let sz = item_sizes[idx];
+            scratch.batch_slots.push(BatchSlot {
+                params_buf: self.device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("matmul_batch_params"),
+                    size: std::mem::size_of::<MatmulParams>() as u64,
+                    usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                }),
+                c_buf: self.device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("matmul_batch_c"),
+                    size: sz,
+                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+                    mapped_at_creation: false,
+                }),
+                c_cap: sz,
+            });
+        }
+        for (slot, &sz) in scratch.batch_slots.iter_mut().zip(item_sizes.iter()) {
+            if sz > slot.c_cap {
+                slot.c_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("matmul_batch_c"),
+                    size: sz,
+                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+                    mapped_at_creation: false,
+                });
+                slot.c_cap = sz;
+            }
+        }
+
+        self.queue.write_buffer(&scratch.a_buf, 0, a_bytes);
+        for (it, slot) in items.iter().zip(scratch.batch_slots.iter()) {
+            let params = MatmulParams {
+                m: m as u32,
+                n: it.n as u32,
+                k: k as u32,
+                _pad: it.format as u32,
+            };
+            self.queue
+                .write_buffer(&slot.params_buf, 0, bytemuck::bytes_of(&params));
+        }
+
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("matmul_quant_batch_encoder"),
+            });
+        let mut staging_offset = 0u64;
+        for (idx, it) in items.iter().enumerate() {
+            let slot = &scratch.batch_slots[idx];
+            let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("matmul_quant_batch_bg"),
+                layout: &self.bind_group_layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: slot.params_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: scratch.a_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: it.b_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: slot.c_buf.as_entire_binding(),
+                    },
+                ],
+            });
+            {
+                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("matmul_quant_batch_pass"),
+                    timestamp_writes: None,
+                });
+                pass.set_pipeline(&self.quant_pipeline);
+                pass.set_bind_group(0, &bind_group, &[]);
+                pass.dispatch_workgroups((it.n as u32).div_ceil(16), (m as u32).div_ceil(16), 1);
+            }
+            let sz = item_sizes[idx];
+            encoder.copy_buffer_to_buffer(&slot.c_buf, 0, &scratch.staging_buf, staging_offset, sz);
+            staging_offset += sz;
+        }
+        self.queue.submit(Some(encoder.finish()));
+
+        let slice = scratch.staging_buf.slice(0..total_out_bytes);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |res| {
+            let _ = tx.send(res);
+        });
+        self.device.poll(wgpu::Maintain::Wait);
+        rx.recv()
+            .context("Failed to receive wgpu batch map status")?
+            .context("wgpu batch buffer mapping failed")?;
+
+        let data = slice.get_mapped_range();
+        let all_f32: &[f32] = bytemuck::cast_slice(&data);
+        let mut results = Vec::with_capacity(items.len());
+        let mut elem_off = 0usize;
+        for it in items {
+            let count = m * it.n;
+            results.push(all_f32[elem_off..elem_off + count].to_vec());
+            elem_off += count;
+        }
+        drop(data);
+        scratch.staging_buf.unmap();
+        Ok(results)
     }
 
     /// Computes `C[m, n] = A[m, k] * B[n, k]^T` on the GPU/iGPU.

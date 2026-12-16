@@ -210,6 +210,71 @@ impl LinearProj {
             }
         }
     }
+
+    fn forward_batch(projs: &[&LinearProj], x: &Tensor) -> Result<Vec<Tensor>> {
+        #[cfg(feature = "wgpu")]
+        if projs.len() > 1
+            && let Some(LinearProj::Wgpu { ctx, in_dim, .. }) = projs.first().copied()
+        {
+            let all_same_ctx = projs.iter().all(|p| {
+                matches!(
+                    p,
+                    LinearProj::Wgpu { ctx: c2, in_dim: d2, .. }
+                        if Arc::ptr_eq(ctx, c2) && *d2 == *in_dim
+                )
+            });
+            if all_same_ctx {
+                let dims = x.dims();
+                let m = x.elem_count() / *in_dim;
+                let a_vec = x
+                    .reshape((m, *in_dim))?
+                    .to_dtype(DType::F32)?
+                    .flatten_all()?
+                    .to_vec1::<f32>()?;
+                let items: Vec<crate::wgpu_backend::QuantBatchItem<'_>> = projs
+                    .iter()
+                    .map(|p| match p {
+                        LinearProj::Wgpu {
+                            b_buf,
+                            format,
+                            out_dim,
+                            ..
+                        } => crate::wgpu_backend::QuantBatchItem {
+                            b_buf,
+                            format: *format,
+                            n: *out_dim,
+                        },
+                        _ => unreachable!(),
+                    })
+                    .collect();
+                let outs = ctx
+                    .matmul_quant_batch(&a_vec, m, *in_dim, &items)
+                    .map_err(|e| candle_core::Error::Msg(e.to_string()))?;
+                let mut tensors = Vec::with_capacity(outs.len());
+                for (out_vec, p) in outs.into_iter().zip(projs.iter()) {
+                    let out_dim = match p {
+                        LinearProj::Wgpu { out_dim, .. } => *out_dim,
+                        _ => unreachable!(),
+                    };
+                    let mut out_dims = dims.to_vec();
+                    if let Some(last) = out_dims.last_mut() {
+                        *last = out_dim;
+                    }
+                    tensors.push(
+                        Tensor::from_vec(out_vec, out_dims.as_slice(), x.device())?
+                            .to_dtype(x.dtype())?,
+                    );
+                }
+                return Ok(tensors);
+            }
+        }
+
+        let mut tensors = Vec::with_capacity(projs.len());
+        for p in projs {
+            tensors.push(p.forward(x)?);
+        }
+        Ok(tensors)
+    }
 }
 
 enum QkvProj {
@@ -409,9 +474,10 @@ impl StreamingLayerWeights {
 
         let (q, k, v) = match &self.qkv {
             QkvProj::Separate { wq, wk, wv, bq, bk, bv } => {
-                let mut q = wq.forward(&norm_x)?;
-                let mut k = wk.forward(&norm_x)?;
-                let mut v = wv.forward(&norm_x)?;
+                let mut qkv = LinearProj::forward_batch(&[wq, wk, wv], &norm_x)?;
+                let mut v = qkv.pop().expect("v projection");
+                let mut k = qkv.pop().expect("k projection");
+                let mut q = qkv.pop().expect("q projection");
                 if let Some(bias) = bq {
                     q = q.broadcast_add(bias)?;
                 }
@@ -531,8 +597,9 @@ impl StreamingLayerWeights {
         let ffn_in = self.ffn_norm.forward(&x)?;
         let mut y = match &self.ffn {
             FfnProj::Separate { w1, w2, w3, use_gelu } => {
-                let gate = w1.forward(&ffn_in)?;
-                let up = w3.forward(&ffn_in)?;
+                let mut gu = LinearProj::forward_batch(&[w1, w3], &ffn_in)?;
+                let up = gu.pop().expect("up projection");
+                let gate = gu.pop().expect("gate projection");
                 let act = if *use_gelu {
                     gate.gelu_erf()?
                 } else {

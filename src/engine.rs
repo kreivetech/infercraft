@@ -123,15 +123,22 @@ fn next_token<M: ModelBackend>(
         let is_weak = hw_info.as_ref().map(|info| info.is_weak_system).unwrap_or(true);
         let is_integrated = hw_info.as_ref().map(|info| info.gpu.is_integrated).unwrap_or(false);
 
+        let alignment = (threads * 4).max(8);
+        let n = tokens.len();
+
         let max_chunk = if is_integrated {
-            256
+            if n <= 512 {
+                n.max(1)
+            } else if n <= 2048 {
+                512
+            } else {
+                n.div_ceil(5).clamp(512, 1024)
+            }
         } else if is_weak {
             64
         } else {
             256
         };
-        let alignment = (threads * 4).max(8);
-        let n = tokens.len();
 
         let chunk_size = if n <= max_chunk {
             let aligned = n.div_ceil(alignment) * alignment;
