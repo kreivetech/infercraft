@@ -172,6 +172,15 @@ struct MatmulParams {
     _pad: u32,
 }
 
+struct ScratchBuffers {
+    params_buf: wgpu::Buffer,
+    a_buf: wgpu::Buffer,
+    a_cap: u64,
+    c_buf: wgpu::Buffer,
+    staging_buf: wgpu::Buffer,
+    out_cap: u64,
+}
+
 /// Pure-Rust GPU compute context backed by `wgpu` (Vulkan / DX12 / Metal),
 /// enabling hardware acceleration on integrated and discrete GPUs.
 pub struct WgpuContext {
@@ -182,6 +191,7 @@ pub struct WgpuContext {
     bind_group_layout: wgpu::BindGroupLayout,
     adapter_name: String,
     max_storage_bytes: usize,
+    scratch: std::sync::Mutex<Option<ScratchBuffers>>,
 }
 
 static GLOBAL_WGPU: OnceCell<Option<Arc<WgpuContext>>> = OnceCell::new();
@@ -320,6 +330,7 @@ impl WgpuContext {
             bind_group_layout,
             adapter_name: info.name,
             max_storage_bytes,
+            scratch: std::sync::Mutex::new(None),
         })
     }
 
@@ -370,34 +381,77 @@ impl WgpuContext {
             _pad: format as u32,
         };
 
-        let params_buf = self
-            .device
-            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("matmul_quant_params"),
-                contents: bytemuck::bytes_of(&params),
-                usage: wgpu::BufferUsages::UNIFORM,
-            });
-        let a_buf = self
-            .device
-            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("matmul_quant_a"),
-                contents: bytemuck::cast_slice(a),
-                usage: wgpu::BufferUsages::STORAGE,
-            });
+        let a_bytes: &[u8] = bytemuck::cast_slice(a);
+        let a_len = (a_bytes.len() as u64).max(4);
+        let out_bytes = ((m * n * std::mem::size_of::<f32>()) as u64).max(4);
 
-        let out_bytes = (m * n * std::mem::size_of::<f32>()) as u64;
-        let c_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("matmul_quant_c"),
-            size: out_bytes,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-            mapped_at_creation: false,
+        let mut scratch_guard = self
+            .scratch
+            .lock()
+            .map_err(|_| anyhow::anyhow!("wgpu scratch lock poisoned"))?;
+        let scratch = scratch_guard.get_or_insert_with(|| {
+            let params_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("matmul_quant_params"),
+                size: std::mem::size_of::<MatmulParams>() as u64,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let a_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("matmul_quant_a"),
+                size: a_len,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let c_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("matmul_quant_c"),
+                size: out_bytes,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+                mapped_at_creation: false,
+            });
+            let staging_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("matmul_quant_staging"),
+                size: out_bytes,
+                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            ScratchBuffers {
+                params_buf,
+                a_buf,
+                a_cap: a_len,
+                c_buf,
+                staging_buf,
+                out_cap: out_bytes,
+            }
         });
-        let staging_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("matmul_quant_staging"),
-            size: out_bytes,
-            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
+
+        if a_len > scratch.a_cap {
+            scratch.a_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("matmul_quant_a"),
+                size: a_len,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            scratch.a_cap = a_len;
+        }
+        if out_bytes > scratch.out_cap {
+            scratch.c_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("matmul_quant_c"),
+                size: out_bytes,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+                mapped_at_creation: false,
+            });
+            scratch.staging_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("matmul_quant_staging"),
+                size: out_bytes,
+                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            scratch.out_cap = out_bytes;
+        }
+
+        self.queue
+            .write_buffer(&scratch.params_buf, 0, bytemuck::bytes_of(&params));
+        self.queue.write_buffer(&scratch.a_buf, 0, a_bytes);
 
         let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("matmul_quant_bg"),
@@ -405,11 +459,11 @@ impl WgpuContext {
             entries: &[
                 wgpu::BindGroupEntry {
                     binding: 0,
-                    resource: params_buf.as_entire_binding(),
+                    resource: scratch.params_buf.as_entire_binding(),
                 },
                 wgpu::BindGroupEntry {
                     binding: 1,
-                    resource: a_buf.as_entire_binding(),
+                    resource: scratch.a_buf.as_entire_binding(),
                 },
                 wgpu::BindGroupEntry {
                     binding: 2,
@@ -417,7 +471,7 @@ impl WgpuContext {
                 },
                 wgpu::BindGroupEntry {
                     binding: 3,
-                    resource: c_buf.as_entire_binding(),
+                    resource: scratch.c_buf.as_entire_binding(),
                 },
             ],
         });
@@ -436,10 +490,10 @@ impl WgpuContext {
             pass.set_bind_group(0, &bind_group, &[]);
             pass.dispatch_workgroups((n as u32).div_ceil(16), (m as u32).div_ceil(16), 1);
         }
-        encoder.copy_buffer_to_buffer(&c_buf, 0, &staging_buf, 0, out_bytes);
+        encoder.copy_buffer_to_buffer(&scratch.c_buf, 0, &scratch.staging_buf, 0, out_bytes);
         self.queue.submit(Some(encoder.finish()));
 
-        let slice = staging_buf.slice(..);
+        let slice = scratch.staging_buf.slice(0..out_bytes);
         let (tx, rx) = std::sync::mpsc::channel();
         slice.map_async(wgpu::MapMode::Read, move |res| {
             let _ = tx.send(res);
@@ -452,7 +506,7 @@ impl WgpuContext {
         let data = slice.get_mapped_range();
         let result: Vec<f32> = bytemuck::cast_slice(&data).to_vec();
         drop(data);
-        staging_buf.unmap();
+        scratch.staging_buf.unmap();
         Ok(result)
     }
 
