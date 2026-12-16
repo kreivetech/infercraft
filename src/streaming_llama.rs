@@ -130,7 +130,8 @@ enum LinearProj {
     #[cfg(feature = "wgpu")]
     Wgpu {
         ctx: Arc<crate::wgpu_backend::WgpuContext>,
-        weight_f32: Vec<f32>,
+        b_buf: Arc<wgpu::Buffer>,
+        format: crate::wgpu_backend::QuantFormat,
         out_dim: usize,
         in_dim: usize,
     },
@@ -145,17 +146,32 @@ impl LinearProj {
         if let Some(ctx) = wgpu_ctx
             && qt.rank() == 2
         {
-            let byte_len = qt.shape().elem_count().saturating_mul(std::mem::size_of::<f32>());
-            if byte_len <= ctx.max_storage_buffer_bytes() {
-                let w = qt.dequantize(&Device::Cpu)?.to_dtype(DType::F32)?;
-                let (out_dim, in_dim) = w.dims2()?;
-                let weight_f32 = w.flatten_all()?.to_vec1::<f32>()?;
-                return Ok(Self::Wgpu {
-                    ctx: Arc::clone(ctx),
-                    weight_f32,
-                    out_dim,
-                    in_dim,
-                });
+            let format = match qt.dtype() {
+                candle_core::quantized::GgmlDType::Q4_0 => {
+                    Some(crate::wgpu_backend::QuantFormat::Q4_0)
+                }
+                candle_core::quantized::GgmlDType::Q8_0 => {
+                    Some(crate::wgpu_backend::QuantFormat::Q8_0)
+                }
+                candle_core::quantized::GgmlDType::Q4K => {
+                    Some(crate::wgpu_backend::QuantFormat::Q4K)
+                }
+                _ => None,
+            };
+            if let Some(format) = format {
+                let dims = qt.shape().dims();
+                let (out_dim, in_dim) = (dims[0], dims[1]);
+                let raw_bytes = qt.data()?;
+                if raw_bytes.len() <= ctx.max_storage_buffer_bytes() {
+                    let b_buf = ctx.upload_quantized_weights(&raw_bytes);
+                    return Ok(Self::Wgpu {
+                        ctx: Arc::clone(ctx),
+                        b_buf,
+                        format,
+                        out_dim,
+                        in_dim,
+                    });
+                }
             }
         }
         Ok(Self::Candle(QMatMul::from_qtensor(qt)?))
@@ -171,7 +187,8 @@ impl LinearProj {
             #[cfg(feature = "wgpu")]
             Self::Wgpu {
                 ctx,
-                weight_f32,
+                b_buf,
+                format,
                 out_dim,
                 in_dim,
             } => {
@@ -183,7 +200,7 @@ impl LinearProj {
                     .flatten_all()?
                     .to_vec1::<f32>()?;
                 let out_vec = ctx
-                    .matmul_nt(&a_vec, weight_f32, m, *out_dim, *in_dim)
+                    .matmul_quant_cached(&a_vec, b_buf, *format, m, *out_dim, *in_dim)
                     .map_err(|e| candle_core::Error::Msg(e.to_string()))?;
                 let mut out_dims = dims.to_vec();
                 if let Some(last) = out_dims.last_mut() {
