@@ -473,6 +473,12 @@ pub fn reset_interrupt() {
     INTERRUPT.store(false, Ordering::SeqCst);
 }
 
+pub(crate) fn touch_activity() {
+    if let Ok(mut act) = LAST_ACTIVITY.lock() {
+        *act = Some(Instant::now());
+    }
+}
+
 /// Returns the name of the compute device hosting the currently loaded model.
 pub fn active_device_name() -> String {
     if let Ok(guard) = LLAMA.try_lock()

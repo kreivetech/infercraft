@@ -540,11 +540,16 @@ impl StreamingLayerWeights {
     }
 }
 
+struct CachedLayer {
+    block: StreamingLayerWeights,
+    is_wgpu: bool,
+}
+
 /// Zero-copy, layer-by-layer streaming model for all supported GGUF architectures
 /// (Llama, Qwen2, Qwen3, DeepSeek distillations, Phi-3/4, and Gemma 1/2/3).
 ///
-/// Only keeps base embeddings, output norm, output head, and a single active
-/// transformer block in memory during forward passes.
+/// Loads transformer blocks from `mmap` on demand and caches active layers
+/// across prefill chunks and decode steps, releasing them when generation ends.
 pub struct StreamingLlamaWeights {
     mmap: Arc<memmap2::Mmap>,
     content: Arc<gguf_file::Content>,
@@ -582,6 +587,7 @@ pub struct StreamingLlamaWeights {
     neg_inf: Tensor,
     device: Device,
     kv_caches: Vec<Option<(Tensor, Tensor)>>,
+    layer_cache: Vec<Option<CachedLayer>>,
     masks: HashMap<(usize, usize), Tensor>,
 }
 
@@ -735,6 +741,7 @@ impl StreamingLlamaWeights {
         let output = LinearProj::from_qtensor(output_qt)?;
 
         let kv_caches = vec![None; block_count];
+        let layer_cache = (0..block_count).map(|_| None).collect();
 
         Ok(Self {
             mmap,
@@ -773,6 +780,7 @@ impl StreamingLlamaWeights {
             neg_inf,
             device: device.clone(),
             kv_caches,
+            layer_cache,
             masks: HashMap::new(),
         })
     }
@@ -1057,12 +1065,68 @@ impl StreamingLlamaWeights {
         }
     }
 
-    /// Clears all per-layer KV caches and cached causal attention masks.
+    /// Clears all per-layer KV caches, cached transformer blocks, and attention masks.
     pub fn clear_cache(&mut self) {
         for cache in self.kv_caches.iter_mut() {
             *cache = None;
         }
+        for layer in self.layer_cache.iter_mut() {
+            *layer = None;
+        }
         self.masks.clear();
+    }
+
+    fn available_ram_mb() -> Option<u64> {
+        #[cfg(target_os = "linux")]
+        {
+            let content = std::fs::read_to_string("/proc/meminfo").ok()?;
+            for line in content.lines() {
+                if let Some(rest) = line.strip_prefix("MemAvailable:") {
+                    let kb = rest.split_whitespace().next()?.parse::<u64>().ok()?;
+                    return Some(kb / 1024);
+                }
+            }
+            None
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            None
+        }
+    }
+
+    /// Evicts only finished/unused cached layers when available RAM drops below a safe floor.
+    fn evict_unused_layers_if_low_mem(&mut self, active_layer: usize) {
+        const LOW_RAM_MB: u64 = 256;
+        const TARGET_RAM_MB: u64 = 384;
+
+        let Some(avail) = Self::available_ram_mb() else {
+            return;
+        };
+        if avail >= LOW_RAM_MB {
+            return;
+        }
+
+        // First evict layers that already finished executing in the current forward pass
+        for idx in 0..active_layer {
+            if self.layer_cache[idx].take().is_some()
+                && Self::available_ram_mb().is_some_and(|mb| mb >= TARGET_RAM_MB)
+            {
+                return;
+            }
+        }
+
+        // If still under pressure, evict any remaining non-active cached layers
+        for idx in (active_layer + 1)..self.layer_cache.len() {
+            if self.layer_cache[idx].take().is_some()
+                && Self::available_ram_mb().is_some_and(|mb| mb >= TARGET_RAM_MB)
+            {
+                return;
+            }
+        }
+    }
+
+    fn should_keep_layer_cached() -> bool {
+        Self::available_ram_mb().is_none_or(|mb| mb >= 128)
     }
 
     /// Returns the native context window length reported by the GGUF metadata.
@@ -1109,8 +1173,21 @@ impl StreamingLlamaWeights {
 
         let use_wgpu = seq_len > 1;
         for layer_idx in 0..self.block_count {
-            // Load ONLY the weights of the current layer from mmap (wgpu for prefill, CPU QMatMul for decode)
-            let layer = self.load_layer_for_step(layer_idx, use_wgpu)?;
+            // Reuse cached layer across prefill chunks and decode steps; only load on miss or backend switch
+            let mut cached = self.layer_cache[layer_idx].take();
+            let needs_load = cached
+                .as_ref()
+                .is_none_or(|entry| entry.is_wgpu != use_wgpu);
+            if needs_load {
+                drop(cached);
+                self.evict_unused_layers_if_low_mem(layer_idx);
+                let block = self.load_layer_for_step(layer_idx, use_wgpu)?;
+                cached = Some(CachedLayer {
+                    block,
+                    is_wgpu: use_wgpu,
+                });
+            }
+            let entry = cached.as_ref().expect("layer must be loaded");
             let mut kv = self.kv_caches[layer_idx].take();
 
             let is_global = self
@@ -1121,7 +1198,7 @@ impl StreamingLlamaWeights {
                 _ => (&self.cos, &self.sin),
             };
 
-            let out = layer.forward(
+            let out = entry.block.forward(
                 &layer_in,
                 mask.as_ref(),
                 index_pos,
@@ -1137,12 +1214,13 @@ impl StreamingLlamaWeights {
                 &mut kv,
             )?;
 
-            // Store back only the KV cache
+            // Store back the KV cache and keep the layer cached until generation ends
             self.kv_caches[layer_idx] = kv;
             layer_in = out;
 
-            // Immediately drop layer to release RSS from memory
-            drop(layer);
+            if Self::should_keep_layer_cached() {
+                self.layer_cache[layer_idx] = cached;
+            }
         }
 
         let x = self.norm.forward(&layer_in)?;

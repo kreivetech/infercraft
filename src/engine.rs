@@ -124,11 +124,11 @@ fn next_token<M: ModelBackend>(
         let is_integrated = hw_info.as_ref().map(|info| info.gpu.is_integrated).unwrap_or(false);
 
         let max_chunk = if is_integrated {
-            64
+            256
         } else if is_weak {
-            32
+            64
         } else {
-            128
+            256
         };
         let alignment = (threads * 4).max(8);
         let n = tokens.len();
@@ -160,6 +160,7 @@ fn next_token<M: ModelBackend>(
             let mut last_logits = None;
             let mut start = 0;
             while start < n {
+                crate::touch_activity();
                 let end = (start + chunk_size).min(n);
                 let chunk = &tokens[start..end];
                 let input = Tensor::new(chunk, &state.device)?.unsqueeze(0)?;
@@ -175,6 +176,7 @@ fn next_token<M: ModelBackend>(
             last_logits.ok_or_else(|| anyhow::anyhow!("Chunked prefill failed to produce logits"))?
         }
     } else {
+        crate::touch_activity();
         let context_start = tokens.len() - 1;
         let input = Tensor::new(&tokens[context_start..], &state.device)?.unsqueeze(0)?;
         state.model.forward(&input, context_start)?
